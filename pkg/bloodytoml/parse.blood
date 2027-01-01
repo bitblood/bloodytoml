@@ -514,36 +514,44 @@ priv fn add_node(mut r: Reader, mut store: Store, s: Source, parent: u32, name: 
 
 /// Reads a value that is no array and no inline table.
 @inline(always)
+@overflow(wrap)
 priv fn read_plain(mut store: Store, s: Source, at: u64, spec: Spec) -> Rec fails { Stop } {
     let c = byte_at(s.bytes, at)
     if c == '"' {
         let end = next_text_stop(s, at + 1)
+        let stop_byte = byte_at(s.bytes, end)
         // Without escapes the text of a string is what stands between its quotes.
-        if byte_at(s.bytes, end) == '"' && (end > at + 1 || byte_at(s.bytes, end + 1) != '"') {
+        if stop_byte == '"' && (end > at + 1 || byte_at(s.bytes, end + 1) != '"') {
             return value_rec(.Str, .Basic, 0, at, end + 1, two((at + 1).to_u32(), (end - at - 1).to_u32()))
         }
+        if stop_byte == '\\' || stop_byte == '\'' {
+            let text = read_basic_from(mut store, s, at, end, spec)?
+            return value_rec(.Str, .Basic, if text.stored { TEXT_STORED } else { 0 }, at, text.end, two(text.at, text.len))
+        }
+    } else if (c - '0') <= 9 || c == '-' || c == '+' {
+        if read_short_number(s.bytes, at) is .Some(rec) { return rec }
     }
     read_other_plain(mut store, s, at, spec)?
 }
 
-@cold
 priv fn read_other_plain(mut store: Store, s: Source, at: u64, spec: Spec) -> Rec fails { Stop } {
     let c = byte_at(s.bytes, at)
     if c == '"' || c == '\'' {
         let (text, style) = read_string(mut store, s, at, spec)?
         return value_rec(.Str, style, if text.stored { TEXT_STORED } else { 0 }, at, text.end, two(text.at, text.len))
     }
-    if read_short_integer(s.bytes, at) is .Some(rec) { return rec }
     read_word(mut store, s, at, spec)?
 }
 
 @inline(always)
-priv fn is_word_byte(c: u8) -> bool { is_bare_byte(c) || c == '+' || c == '.' || c == ':' }
+priv fn is_word_byte(c: u8) -> bool { WORD_BYTE[c.to_u64()] != 0 }
 
-/// Reads a whole number of up to 18 digits with an optional sign, which always fits. Answers nothing for every other form.
+/// Reads a whole number of up to 18 digits or a simple decimal float (`<= 15` significant digits,
+/// `<= 22` fractional digits, no exponent or underscores) in a single pass. Answers nothing for
+/// every other form, which falls back to [[read_word]].
 @inline(always)
 @overflow(wrap)
-priv fn read_short_integer(b: [u8], start: u64) -> Option<Rec> {
+priv fn read_short_number(b: [u8], start: u64) -> Option<Rec> {
     let first = byte_at(b, start)
     let neg = first == '-'
     let digits = if neg || first == '+' { start + 1 } else { start }
@@ -552,27 +560,50 @@ priv fn read_short_integer(b: [u8], start: u64) -> Option<Rec> {
         value = value * 10 + (b[end] - '0').to_u64()
         end += 1
     }
-    if end == digits || is_word_byte(byte_at(b, end)) || (b[digits] == '0' && end > digits + 1) { return .None }
-    let bits = if neg { 0 - value } else { value }
-    .Some(value_rec(.Int, .Plain, 0, start, end, bits))
+    if end == digits || (b[digits] == '0' && end > digits + 1) { return .None }
+    let next = byte_at(b, end)
+    if !is_word_byte(next) {
+        let bits = if neg { 0 - value } else { value }
+        return .Some(value_rec(.Int, .Plain, 0, start, end, bits))
+    }
+    if next != '.' { return .None }
+    let whole = end - digits
+    let sig: u64 = if b[digits] == '0' { 0 } else { whole }
+    if sig > 15 { return .None }
+    end += 1
+    let frac_start = end
+    while is_digit(byte_at(b, end)) {
+        let d = (b[end] - '0').to_u64()
+        if sig > 0 || d != 0 { sig += 1 }
+        if sig > 15 { return .None }
+        value = value * 10 + d
+        end += 1
+    }
+    let frac_len = end - frac_start
+    if frac_len == 0 || frac_len > 22 || is_word_byte(byte_at(b, end)) { return .None }
+    let mag = value.to_f64() / POW10_F64[frac_len]
+    let bits = std.f64.to_bits(if neg { -mag } else { mag })
+    .Some(value_rec(.Float, .Plain, 0, start, end, bits))
 }
 
+@inline(always)
 priv fn datetime_end(b: [u8], start: u64, end: u64, spec: Spec) -> Option<u64> {
-    let (_, stop) = take_datetime(b, start, spec)?
+    let stop = scan_datetime_end(b, start, spec)?
     if stop < end || is_word_byte(byte_at(b, stop)) { return .None }
     .Some(stop)
 }
 
 /// Reads a boolean, a number, a date or a time.
+@overflow(wrap)
 priv fn read_word(mut store: Store, s: Source, start: u64, spec: Spec) -> Rec fails { Stop } {
     let b = s.bytes
     let end = start
     while is_word_byte(byte_at(b, end)) { end += 1 }
     if end == start { fail Stop { kind: .Expected { what: .Value }, at: start } }
     let word = b[start..end]
-    if std.bytes.eq(word, "true") { return value_rec(.Bool, .Plain, 0, start, end, 1) }
-    if std.bytes.eq(word, "false") { return value_rec(.Bool, .Plain, 0, start, end, 0) }
     let c = b[start]
+    if c == 't' && std.bytes.eq(word, "true") { return value_rec(.Bool, .Plain, 0, start, end, 1) }
+    if c == 'f' && std.bytes.eq(word, "false") { return value_rec(.Bool, .Plain, 0, start, end, 0) }
     // `100e-1` has a dash at the same place, but is a number.
     let dated = word.len() > 4 && word[4] == '-' && is_digit(c) && is_digit(word[1]) && is_digit(word[2]) && is_digit(word[3])
     let timed = word.len() > 2 && is_digit(c) && word[2] == ':'
