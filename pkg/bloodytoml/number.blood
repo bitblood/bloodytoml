@@ -1,36 +1,232 @@
 /// Integers and floats.
 namespace bloodytoml
 
+priv fn make_hex_lut() -> [u8; 256] {
+    let lut: [u8; 256] = [0xFF; 256]
+    for i in 0u64..10 { lut[48 + i] = i.to_u8() }
+    for i in 0u64..6 {
+        lut[97 + i] = (10 + i).to_u8()
+        lut[65 + i] = (10 + i).to_u8()
+    }
+    lut
+}
+
+/// Hex digit value (`0..15`), or `0xFF` when the byte is not a hex digit.
+priv const HEX: [u8; 256] = make_hex_lut()
+
+priv fn make_word_byte_lut() -> [u8; 256] {
+    let lut: [u8; 256] = [0; 256]
+    for i in 48u64..=57 { lut[i] = 1 }
+    for i in 65u64..=90 { lut[i] = 1 }
+    for i in 97u64..=122 { lut[i] = 1 }
+    lut[95] = 1
+    lut[45] = 1
+    lut[43] = 1
+    lut[46] = 1
+    lut[58] = 1
+    lut
+}
+
+/// `1` for every byte that can appear inside a TOML bare word, number or date/time, `0` otherwise.
+priv const WORD_BYTE: [u8; 256] = make_word_byte_lut()
+
+/// Exact IEEE-754 binary64 powers of 10 (`10^0` through `10^22`).
+priv const POW10_F64: [f64; 23] = [
+    1e0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10,
+    1e11, 1e12, 1e13, 1e14, 1e15, 1e16, 1e17, 1e18, 1e19, 1e20, 1e21, 1e22,
+]
+
+@derive(Copy, Eq)
+priv enum Sign { Plus, Minus }
+
 /// Reads the number that fills `b` exactly. Answers the bits that [[Rec]] keeps, too. The end of
 /// `spare` serves as a place for digits and stays as it was.
+@overflow(wrap)
 priv fn take_number(b: [u8], mut spare: Vec<u8>) -> (Kind, Style, u64) fails { ErrorKind } {
     let signed = b[0] == '+' || b[0] == '-'
+    let sign: Sign = if b[0] == '-' { .Minus } else { .Plus }
     let digits = if signed { b[1..b.len()] } else { b }
     if digits.is_empty() { fail .BadNumber }
-    if std.bytes.eq(digits, "inf") || std.bytes.eq(digits, "nan") {
-        let value = if digits[0] == 'i' { std.f64.INFINITY } else { std.f64.NAN }
-        return (.Float, .Plain, std.f64.to_bits(if b[0] == '-' { -value } else { value }))
+    let first = digits[0]
+    if first == 'i' || first == 'n' {
+        if std.bytes.eq(digits, "inf") || std.bytes.eq(digits, "nan") {
+            let value = if first == 'i' { std.f64.INFINITY } else { std.f64.NAN }
+            return (.Float, .Plain, std.f64.to_bits(if sign == .Minus { -value } else { value }))
+        }
+        fail .BadNumber
     }
-    if digits.len() > 2 && digits[0] == '0' && (digits[1] == 'x' || digits[1] == 'o' || digits[1] == 'b') {
+    if first == '0' && digits.len() > 2 && (digits[1] == 'x' || digits[1] == 'o' || digits[1] == 'b') {
         if signed { fail .BadNumber }
         return take_radix(digits[2..digits.len()], digits[1])?
     }
-    let whole = run_of_digits(digits, 0)?
-    if digits[0] == '0' && whole > 1 { fail .BadNumber }
-    if whole == digits.len() { return (.Int, .Plain, take_decimal(digits, b[0] == '-')?.cast_unsigned()) }
-    let at = whole
-    if digits[at] == '.' { at = run_of_digits(digits, at + 1)? }
-    if at < digits.len() && (digits[at] == 'e' || digits[at] == 'E') {
-        at += 1
-        if at < digits.len() && (digits[at] == '+' || digits[at] == '-') { at += 1 }
-        at = run_of_digits(digits, at)?
+    // Single-pass scan of the whole part: validates digits/underscores and accumulates value.
+    let (whole, mantissa, u0) = scan_whole(digits)?
+    if first == '0' && whole > 1 { fail .BadNumber }
+    if whole == digits.len() {
+        if !u0 && whole <= 18 {
+            let val = mantissa.cast_signed()
+            return (.Int, .Plain, (if sign == .Minus { -val } else { val }).cast_unsigned())
+        }
+        return (.Int, .Plain, take_decimal(digits, sign, u0)?.cast_unsigned())
     }
-    if at != digits.len() { fail .BadNumber }
-    (.Float, .Plain, std.f64.to_bits(take_float(b, mut spare)?))
+    let sig: u64 = if first == '0' { 0 } else { whole }
+    take_float_parts(b, digits, whole, mantissa, sig, u0, sign, mut spare)?
 }
 
-priv fn take_float(b: [u8], mut spare: Vec<u8>) -> f64 fails { ErrorKind } {
-    if std.bytes.find_byte(b, 0, b.len(), '_') == b.len() {
+/// Scans the whole-number digit run from index 0, accumulating up to 18 digits in `mantissa`.
+@inline(always)
+@overflow(wrap)
+priv fn scan_whole(b: [u8]) -> (u64, u64, bool) fails { ErrorKind } {
+    let at: u64 = 0
+    let mantissa: u64 = 0
+    let has_underscore = false
+    loop {
+        if at >= b.len() { fail .BadNumber }
+        let d = b[at] - '0'
+        if d > 9 { fail .BadNumber }
+        if at < 18 { mantissa = mantissa * 10 + d.to_u64() }
+        at += 1
+        while at < b.len() {
+            let next = b[at] - '0'
+            if next > 9 { break }
+            if at < 18 { mantissa = mantissa * 10 + next.to_u64() }
+            at += 1
+        }
+        if at >= b.len() || b[at] != '_' { return (at, mantissa, has_underscore) }
+        has_underscore = true
+        at += 1
+    }
+}
+
+/// Finishes scanning a float's fractional and exponent parts in a single pass, using Clinger's
+/// IEEE-754 exact `f64` fast path (`<= 15` significant digits, `-22 <= exp <= 22`, no underscores).
+@overflow(wrap)
+priv fn take_float_parts(
+    b: [u8],
+    digits: [u8],
+    whole: u64,
+    init_mantissa: u64,
+    init_sig: u64,
+    u0: bool,
+    sign: Sign,
+    mut spare: Vec<u8>,
+) -> (Kind, Style, u64) fails { ErrorKind } {
+    let at = whole
+    let mantissa = init_mantissa
+    let sig = init_sig
+    let exp: i64 = 0
+    let has_underscore = u0
+    let fast_ok = !u0 && sig <= 15
+    if digits[at] == '.' {
+        at += 1
+        let (next, m, s, frac_exp, u1) = scan_frac(digits, at, mantissa, sig)?
+        at = next
+        mantissa = m
+        sig = s
+        exp = frac_exp
+        if u1 {
+            has_underscore = true
+            fast_ok = false
+        } else if sig > 15 {
+            fast_ok = false
+        }
+    }
+    if at < digits.len() && (digits[at] == 'e' || digits[at] == 'E') {
+        at += 1
+        let exp_sign: Sign = .Plus
+        if at < digits.len() && (digits[at] == '+' || digits[at] == '-') {
+            if digits[at] == '-' { exp_sign = .Minus }
+            at += 1
+        }
+        let (next, e_val, u2) = scan_exp(digits, at)?
+        at = next
+        if u2 {
+            has_underscore = true
+            fast_ok = false
+        } else if e_val > 1000 {
+            fast_ok = false
+        } else {
+            exp += if exp_sign == .Minus { -e_val } else { e_val }
+        }
+    }
+    if at != digits.len() { fail .BadNumber }
+    if fast_ok {
+        if mantissa == 0 {
+            return (.Float, .Plain, std.f64.to_bits(if sign == .Minus { -0.0 } else { 0.0 }))
+        }
+        if exp >= -22 && exp <= 22 {
+            let abs_val = if exp >= 0 {
+                mantissa.to_f64() * POW10_F64[exp.to_u64()]
+            } else {
+                mantissa.to_f64() / POW10_F64[(-exp).to_u64()]
+            }
+            return (.Float, .Plain, std.f64.to_bits(if sign == .Minus { -abs_val } else { abs_val }))
+        }
+    }
+    (.Float, .Plain, std.f64.to_bits(take_float(b, has_underscore, mut spare)?))
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn scan_frac(b: [u8], from: u64, init_m: u64, init_sig: u64) -> (u64, u64, u64, i64, bool) fails { ErrorKind } {
+    let at = from
+    let m = init_m
+    let sig = init_sig
+    let exp: i64 = 0
+    let has_underscore = false
+    loop {
+        if at >= b.len() { fail .BadNumber }
+        let d = b[at] - '0'
+        if d > 9 { fail .BadNumber }
+        if sig != 0 || d != 0 {
+            sig += 1
+            if sig <= 15 { m = m * 10 + d.to_u64() }
+        }
+        exp -= 1
+        at += 1
+        while at < b.len() {
+            let next = b[at] - '0'
+            if next > 9 { break }
+            if sig != 0 || next != 0 {
+                sig += 1
+                if sig <= 15 { m = m * 10 + next.to_u64() }
+            }
+            exp -= 1
+            at += 1
+        }
+        if at >= b.len() || b[at] != '_' { return (at, m, sig, exp, has_underscore) }
+        has_underscore = true
+        at += 1
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn scan_exp(b: [u8], from: u64) -> (u64, i64, bool) fails { ErrorKind } {
+    let at = from
+    let e_val: i64 = 0
+    let has_underscore = false
+    loop {
+        if at >= b.len() { fail .BadNumber }
+        let d = b[at] - '0'
+        if d > 9 { fail .BadNumber }
+        if e_val <= 1000 { e_val = e_val * 10 + d.to_i64() }
+        at += 1
+        while at < b.len() {
+            let next = b[at] - '0'
+            if next > 9 { break }
+            if e_val <= 1000 { e_val = e_val * 10 + next.to_i64() }
+            at += 1
+        }
+        if at >= b.len() || b[at] != '_' { return (at, e_val, has_underscore) }
+        has_underscore = true
+        at += 1
+    }
+}
+
+@cold
+priv fn take_float(b: [u8], has_underscore: bool, mut spare: Vec<u8>) -> f64 fails { ErrorKind } {
+    if !has_underscore {
         return std.num.parse_f64_bytes(b) catch { std.Malformed { .. } => fail .BadNumber }
     }
     let start = spare.len()
@@ -40,20 +236,32 @@ priv fn take_float(b: [u8], mut spare: Vec<u8>) -> f64 fails { ErrorKind } {
     value.ok() ?? bad_number()?
 }
 
+@cold
 priv fn bad_number() -> f64 fails { ErrorKind } { fail .BadNumber }
 
-/// Skips digits with single underscores between them, and answers where they end.
-priv fn run_of_digits(b: [u8], from: u64) -> u64 fails { ErrorKind } {
-    let at = from
-    loop {
-        if at >= b.len() || !is_digit(b[at]) { fail .BadNumber }
-        while at < b.len() && is_digit(b[at]) { at += 1 }
-        if at >= b.len() || b[at] != '_' { return at }
-        at += 1
-    }
+priv fn take_decimal(digits: [u8], sign: Sign, has_underscore: bool) -> i64 fails { ErrorKind } {
+    if digits.len() <= 18 { return take_decimal_fast(digits, sign, has_underscore) }
+    take_decimal_large(digits, sign)?
 }
 
-priv fn take_decimal(digits: [u8], negative: bool) -> i64 fails { ErrorKind } {
+/// Up to 18 decimal digits always fit in `i64` without overflow.
+@overflow(wrap)
+priv fn take_decimal_fast(digits: [u8], sign: Sign, has_underscore: bool) -> i64 {
+    let value: u64 = 0
+    if !has_underscore {
+        for i in 0..digits.len() { value = value * 10 + (digits[i] - '0').to_u64() }
+    } else {
+        for i in 0..digits.len() {
+            let c = digits[i]
+            if c != '_' { value = value * 10 + (c - '0').to_u64() }
+        }
+    }
+    let signed = value.cast_signed()
+    if sign == .Minus { -signed } else { signed }
+}
+
+@cold
+priv fn take_decimal_large(digits: [u8], sign: Sign) -> i64 fails { ErrorKind } {
     // Counts downwards, because the smallest integer has no positive counterpart.
     let value: i64 = 0
     for i in 0..digits.len() {
@@ -62,11 +270,12 @@ priv fn take_decimal(digits: [u8], negative: bool) -> i64 fails { ErrorKind } {
         value = std.i64.checked_mul(value, 10) ?? too_large()?
         value = std.i64.checked_sub(value, digit) ?? too_large()?
     }
-    if negative { return value }
+    if sign == .Minus { return value }
     if value == std.i64.MIN { fail .NumberTooLarge }
     -value
 }
 
+@cold
 priv fn too_large() -> i64 fails { ErrorKind } { fail .NumberTooLarge }
 
 priv fn take_radix(digits: [u8], mark: u8) -> (Kind, Style, u64) fails { ErrorKind } {
@@ -76,12 +285,13 @@ priv fn take_radix(digits: [u8], mark: u8) -> (Kind, Style, u64) fails { ErrorKi
     // An underscore needs a digit on both sides.
     let after_digit = false
     for i in 0..digits.len() {
-        if digits[i] == '_' {
+        let c = digits[i]
+        if c == '_' {
             if !after_digit { fail .BadNumber }
             after_digit = false
             continue
         }
-        let digit = hex_value(digits[i]) ?? 16
+        let digit = HEX[c.to_u64()].to_u64()
         if digit >= base { fail .BadNumber }
         if value > (std.i64.MAX.to_u64() - digit) / base { fail .NumberTooLarge }
         value = value * base + digit
@@ -89,11 +299,4 @@ priv fn take_radix(digits: [u8], mark: u8) -> (Kind, Style, u64) fails { ErrorKi
     }
     if !after_digit { fail .BadNumber }
     (.Int, style, value)
-}
-
-priv fn hex_value(c: u8) -> Option<u64> {
-    if c >= '0' && c <= '9' { return .Some((c - '0').to_u64()) }
-    if c >= 'a' && c <= 'f' { return .Some((c - 'a').to_u64() + 10) }
-    if c >= 'A' && c <= 'F' { return .Some((c - 'A').to_u64() + 10) }
-    .None
 }
