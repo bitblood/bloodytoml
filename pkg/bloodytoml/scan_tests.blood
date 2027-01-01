@@ -37,3 +37,17 @@ test "a search ends at the end of the text, also in memory that was used before"
         }
     }
 }
+
+test "window marks report ascii vs non-ascii in body and tail" {
+    let wm = WindowMarks { key_ends: [0; 66], text_stops: [0; 66] }
+    assert mark_window(mut wm, "", 0, MARK_WINDOW)
+    assert mark_window(mut wm, "a = 1\nb = \"hello\"\n", 0, MARK_WINDOW)
+    assert !mark_window(mut wm, "\u{feff}a = 1\n", 0, MARK_WINDOW)
+    let big: Vec<u8> = Vec.filled(MARK_WINDOW + 17, 'a')
+    assert mark_window(mut wm, big, 0, MARK_WINDOW)
+    assert wm.marked == MARK_WINDOW
+    big[MARK_WINDOW + 10] = 0xC3
+    assert mark_window(mut wm, big, 0, MARK_WINDOW)
+    assert !mark_window(mut wm, big, MARK_WINDOW, MARK_WINDOW)
+    assert wm.marked == big.len()
+}

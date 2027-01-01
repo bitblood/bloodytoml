@@ -21,6 +21,11 @@ priv struct Index {
     priv seed: u64
     /// Places that were looked at in vain, see [[is_too_slow]].
     priv work: u64
+    /// Cached probe miss from [[find_indexed_child]] so [[index_last_child]] skips re-hashing and re-probing.
+    priv last_table: u32
+    priv last_hash: u64
+    priv last_slot: u64
+    priv last_size: u64
     /// The tables that were made last, each on the place that the end of its number names.
     priv recent: [Seen; 16]
 }
@@ -35,7 +40,9 @@ priv struct Seen {
 
 priv const NOTHING_SEEN: [Seen; 16] = [Seen { table: 0, bits: 0 }; 16]
 
-priv fn new_child_index() -> Index { Index { entries: [], size: 0, used: 0, seed: 0, work: 0, recent: NOTHING_SEEN } }
+priv fn new_child_index() -> Index {
+    Index { entries: [], size: 0, used: 0, seed: 0, work: 0, last_table: 0, last_hash: 0, last_slot: 0, last_size: 0, recent: NOTHING_SEEN }
+}
 
 /// Forgets all keys but keeps the memory.
 priv fn clear_index(mut index: Index, seed: u64) {
@@ -43,11 +50,22 @@ priv fn clear_index(mut index: Index, seed: u64) {
     index.used = 0
     index.seed = seed
     index.work = 0
+    index.last_size = 0
     index.recent = NOTHING_SEEN
 }
 
 @inline(always)
+@overflow(wrap)
 priv fn note_table(mut index: Index, table: u32) { index.recent[(table & 15).to_u64()] = Seen { table: table, bits: 0 } }
+
+/// Packs `1..=7` bytes at `src[at..at + len]` into the same low-byte layout as `load_u64_le >> (64 - 8 * len)`.
+@cold
+@overflow(wrap)
+priv fn short_key_bits(src: [u8], at: u64, len: u64) -> u64 {
+    let own: u64 = 0
+    for i in 0..len { own |= src[at + i].to_u64() << (i * 8) }
+    own
+}
 
 /// Whether `name` is surely not in `table` yet. The next time it may be.
 @inline(always)
@@ -55,16 +73,20 @@ priv fn note_table(mut index: Index, table: u32) { index.recent[(table & 15).to_
 priv fn is_new(mut index: Index, src: [u8], table: u32, name: Name) -> bool {
     let place = (table & 15).to_u64()
     let seen = index.recent[place]
-    if seen.table != table { return false }
-    let end = name.at.to_u64() + name.len.to_u64()
-    if name.flags & KEY_STORED != 0 || end < 8 || name.len == 0 {
+    if seen.table != table || seen.bits == std.u64.MAX { return false }
+    if name.flags & KEY_STORED != 0 || name.len == 0 {
         // Rare keys. Every key may be equal to this one from now on.
         index.recent[place].bits = std.u64.MAX
         return false
     }
+    let end = name.at.to_u64() + name.len.to_u64()
     // The last eight bytes of a key and its length tell most keys apart.
-    let last = std.bytes.load_u64_le(src, end - 8)
-    let own = if name.len < 8 { last >> (64 - 8 * name.len.to_u64()) } else { last }
+    let own = if end >= 8 {
+        let last = std.bytes.load_u64_le(src, end - 8)
+        if name.len < 8 { last >> (64 - 8 * name.len.to_u64()) } else { last }
+    } else {
+        short_key_bits(src, name.at.to_u64(), name.len.to_u64())
+    }
     let bit = 1u64 << (((own ^ name.len.to_u64()) * 0x9E37_79B9_7F4A_7C15) >> 58)
     index.recent[place].bits = seen.bits | bit
     seen.bits & bit == 0
@@ -78,16 +100,26 @@ priv fn hash_key(seed: u64, table: u32, key: [u8]) -> u64 {
 }
 
 /// Finds `key` in a document that is complete.
+@overflow(wrap)
 priv fn lookup(store: Store, src: [u8], table: u32, key: [u8]) -> Option<u32> {
     let rec = store.nodes[table.to_u64()]
-    if count_of(rec) > FEW {
+    let count = count_of(rec).to_u64()
+    if count > FEW.to_u64() {
         let id = search(store, src, table, key, hash_key(store.index.seed, table, key)).0
         return if id == 0 { .None } else { .Some(id) }
     }
     let len = std.num.min(key.len(), 255).to_u8()
-    for i in 0..count_of(rec).to_u64() {
-        let id = child_at(store, rec, i)
-        if store.nodes[id.to_u64()].key_len == len && std.bytes.eq(key_of(store, src, id), key) { return .Some(id) }
+    let first = first_of(rec.bits).to_u64()
+    if has(rec, SCATTERED) {
+        for i in 0..count {
+            let id = store.slots[first + i]
+            if store.nodes[id.to_u64()].key_len == len && std.bytes.eq(key_of(store, src, id), key) { return .Some(id) }
+        }
+    } else {
+        for i in 0..count {
+            let id = (first + i).to_u32()
+            if store.nodes[id.to_u64()].key_len == len && std.bytes.eq(key_of(store, src, id), key) { return .Some(id) }
+        }
     }
     .None
 }
@@ -99,42 +131,62 @@ priv fn find_child(mut store: Store, src: [u8], table: u32, name: Name, at: u64)
     find_known_child(mut store, src, table, name, at)?
 }
 
+@overflow(wrap)
 priv fn find_known_child(mut store: Store, src: [u8], table: u32, name: Name, at: u64) -> u32 fails { Stop } {
     let rec = store.nodes[table.to_u64()]
-    if count_of(rec) > FEW { return find_indexed_child(mut store, src, table, name, at)? }
-    for i in 0..count_of(rec).to_u64() {
+    let count = count_of(rec).to_u64()
+    if count > FEW.to_u64() { return find_indexed_child(mut store, src, table, name, at)? }
+    if count == 0 { return 0 }
+    let want = name_bytes(store, src, name)
+    let i = count
+    while i > 0 {
+        i -= 1
         let id = child_at(store, rec, i)
-        if store.nodes[id.to_u64()].key_len == name.len && std.bytes.eq(key_of(store, src, id), name_bytes(store, src, name)) { return id }
+        if store.nodes[id.to_u64()].key_len == name.len && std.bytes.eq(key_of(store, src, id), want) { return id }
     }
     0
 }
 
+@overflow(wrap)
 priv fn find_indexed_child(mut store: Store, src: [u8], table: u32, name: Name, at: u64) -> u32 fails { Stop } {
     let key = name_bytes(store, src, name)
-    let (id, work, capped) = search(store, src, table, key, hash_key(store.index.seed, table, key))
+    let hash = hash_key(store.index.seed, table, key)
+    let (id, work, capped, slot) = search(store, src, table, key, hash)
     store.index.work += work
     if capped || is_too_slow(store.index, at) { fail Stop { kind: .LookalikeKeys, at: at } }
+    if id == 0 {
+        store.index.last_table = table
+        store.index.last_hash = hash
+        store.index.last_slot = slot
+        store.index.last_size = store.index.size
+    } else {
+        store.index.last_size = 0
+    }
     id
 }
 
-/// The node of `key` or 0, how many places were looked at in vain, and whether the per-probe cap was
-/// hit. A key with the same hash counts more the longer it is, because it has to be compared.
-priv fn search(store: Store, src: [u8], table: u32, key: [u8], hash: u64) -> (u32, u64, bool) {
-    let mask = store.index.size - 1
+/// The node of `key` or 0, how many places were looked at in vain, whether the per-probe cap was
+/// hit, and the slot where probing stopped. A key with the same hash counts more the longer it is,
+/// because it has to be compared.
+@overflow(wrap)
+priv fn search(store: Store, src: [u8], table: u32, key: [u8], hash: u64) -> (u32, u64, bool, u64) {
+    let size = store.index.size
+    let mask = size - 1
+    let entries = store.index.entries.view_of()[size..size * 2]
     let place = hash & mask
     let work: u64 = 0
     let steps: u64 = 0
     loop {
-        let entry = store.index.entries[store.index.size + place]
-        if entry == 0 { return (0, work, false) }
+        let entry = entries[place]
+        if entry == 0 { return (0, work, false, place) }
         if entry >> 32 == hash {
             let id = first_of(entry)
-            if store.nodes[id.to_u64()].parent == table && std.bytes.eq(key_of(store, src, id), key) { return (id, work, false) }
+            if store.nodes[id.to_u64()].parent == table && std.bytes.eq(key_of(store, src, id), key) { return (id, work, false, place) }
             work += key.len() / 16
         }
         work += 1
         steps += 1
-        if steps >= MAX_PROBE { return (0, work, true) }
+        if steps >= MAX_PROBE { return (0, work, true, place) }
         place = (place + 1) & mask
     }
 }
@@ -142,14 +194,39 @@ priv fn search(store: Store, src: [u8], table: u32, key: [u8], hash: u64) -> (u3
 /// Whether the keys were chosen to share their places. Honest keys share them so rarely that a search
 /// takes less than two steps in vain on average, and each key takes several of the `read` bytes. So
 /// this allows far more than honest keys need, and still no more work than the length of the text.
+@inline(always)
+@overflow(wrap)
 priv fn is_too_slow(index: Index, read: u64) -> bool { index.work > 4096 + read * 16 }
 
 /// Adds the last child of `table` to the index. The one that is too many for [[FEW]] brings all others
 /// with it.
+@overflow(wrap)
 priv fn index_last_child(mut store: Store, src: [u8], table: u32, at: u64) -> () fails { Stop } {
     let rec = store.nodes[table.to_u64()]
     let count = count_of(rec).to_u64()
-    for i in (if count == FEW.to_u64() + 1 { 0 } else { count - 1 })..count {
+    if count > FEW.to_u64() + 1 {
+        let id = child_at(store, rec, count - 1)
+        let cached = store.index.last_size != 0 && store.index.last_table == table && store.index.last_size == store.index.size
+        store.index.last_size = 0
+        if cached {
+            let hash = store.index.last_hash
+            let entry = (hash << 32) | id.to_u64()
+            if (store.index.used + 1) * 2 <= store.index.size {
+                store.index.entries[store.index.size + store.index.last_slot] = entry
+                store.index.used += 1
+                return ()
+            }
+            grow_index(mut store.index, at)?
+            add_entry(mut store.index, entry, at)?
+            return ()
+        }
+        let hash = hash_key(store.index.seed, table, key_of(store, src, id))
+        if (store.index.used + 1) * 2 > store.index.size { grow_index(mut store.index, at)? }
+        add_entry(mut store.index, (hash << 32) | id.to_u64(), at)?
+        return ()
+    }
+    store.index.last_size = 0
+    for i in 0..count {
         let id = child_at(store, rec, i)
         let hash = hash_key(store.index.seed, table, key_of(store, src, id))
         // Half of the places stay free, so that there is always a free one near.
@@ -159,6 +236,7 @@ priv fn index_last_child(mut store: Store, src: [u8], table: u32, at: u64) -> ()
 }
 
 @inline(always)
+@overflow(wrap)
 priv fn add_entry(mut index: Index, entry: u64, at: u64) -> () fails { Stop } {
     let mask = index.size - 1
     let place = (entry >> 32) & mask
@@ -170,7 +248,8 @@ priv fn add_entry(mut index: Index, entry: u64, at: u64) -> () fails { Stop } {
     add_entry_probe(mut index, entry, place, at)?
 }
 
-@inline(never)
+@cold
+@overflow(wrap)
 priv fn add_entry_probe(mut index: Index, entry: u64, start: u64, at: u64) -> () fails { Stop } {
     let mask = index.size - 1
     let place = (start + 1) & mask
@@ -188,6 +267,8 @@ priv fn add_entry_probe(mut index: Index, entry: u64, start: u64, at: u64) -> ()
 
 /// Doubles the index. Each text starts with a small one, so that a short text does not pay for a long
 /// one before it.
+@cold
+@overflow(wrap)
 priv fn grow_index(mut index: Index, at: u64) -> () fails { Stop } {
     let old = index.size
     let size = std.num.max(old * 2, 64)
@@ -196,5 +277,6 @@ priv fn grow_index(mut index: Index, at: u64) -> () fails { Stop } {
     while index.entries.len() < size * 2 { index.entries.push(0) }
     index.size = size
     index.used = 0
+    index.last_size = 0
     for i in old..old * 2 { if index.entries[i] != 0 { add_entry(mut index, index.entries[i], at)? } }
 }

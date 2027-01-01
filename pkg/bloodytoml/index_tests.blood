@@ -234,3 +234,17 @@ test "multi-table bloom-bypass collisions are refused on insert" {
     assert (try parse(text, hash_seed: seed)) is .Err(Error { kind: .LookalikeKeys, .. })
     assert parse(text, hash_seed: seed + 1)?.root().len() == tables
 }
+
+test "short keys at start of file match bloom layout without poisoning" {
+    let keys = ["a", "ab", "abc", "abcd", "abcde", "abcdef", "abcdefg"]
+    for i in 0..keys.len() {
+        let k = keys[i]
+        let index = new_child_index()
+        note_table(mut index, 0)
+        let name = Name { at: 0, len: k.len().to_u8(), flags: 0 }
+        assert is_new(mut index, k, 0, name)
+        assert index.recent[0].bits == bloom_bit(k)
+        assert index.recent[0].bits != std.u64.MAX
+        assert !is_new(mut index, k, 0, name)
+    }
+}
