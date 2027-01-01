@@ -49,14 +49,24 @@ pub fn Node.decode<T: std.Json>(n: Node) -> T fails { Error } {
 /// value, when an integer does not fit an `i64`, and when more than 127 arrays and tables sit inside
 /// each other.
 pub fn encode<T: std.Json>(x: T, options: EmitOptions = EmitOptions {}) -> str fails { EncodeError } {
+    let out = std.bytes.Bytes.new()
+    encode_into(x, mut out, options)?
+    out.into_str_lossy()
+}
+
+/// Adds the text of [[encode]] at the end of `out`.
+pub fn encode_into<T: std.Json>(x: T, mut out: std.bytes.Bytes, options: EmitOptions = EmitOptions {}) -> () fails { EncodeError } {
     let json = std.json.encode(x)
     if json.len() > 0xFFFF_FF00 {
         match value_from_json(json, true)? {
-            .Table { table } => return emit(table, options)
+            .Table { table } => {
+                emit_into(table, mut out, options)
+                return ()
+            }
             _ => fail EncodeError { kind: .NotATable, key: "" }
         }
     }
-    emit_json_bytes(json, options)?
+    emit_json_bytes_into(json, mut out, options)?
 }
 
 /// Any type of your own as a value, with the rules of [[encode]].
@@ -321,7 +331,7 @@ priv struct JsonArenaReader {
     priv dup_hashes: Vec<u32>
 }
 
-priv fn emit_json_bytes(bytes: [u8], options: EmitOptions) -> str fails { EncodeError } {
+priv fn emit_json_bytes_into(bytes: [u8], mut out: std.bytes.Bytes, options: EmitOptions) -> () fails { EncodeError } {
     let est = bytes.len() / 12 + 8
     let r = JsonArenaReader {
         bytes: bytes,
@@ -351,9 +361,8 @@ priv fn emit_json_bytes(bytes: [u8], options: EmitOptions) -> str fails { Encode
     if r.store.nodes.is_empty() || r.store.nodes[0].kind != .Table {
         fail EncodeError { kind: .NotATable, key: "" }
     }
-    let out = std.bytes.Bytes.with_capacity(bytes.len() + bytes.len() / 4)
+    out.reserve(bytes.len() + bytes.len() / 4)
     write_tree(mut out, JsonNode { store: r.store, src: bytes, id: 0 }, options)
-    out.into_str_lossy()
 }
 
 @overflow(wrap)

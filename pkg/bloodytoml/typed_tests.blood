@@ -271,3 +271,16 @@ test "what encode writes, decode reads back" (seed: u64) {
     assert doc.decode<Value>()? == doc.root().to_value()
     assert Value.of(every)? == doc.root().to_value()
 }
+
+@derive(std.Json, Eq, Show)
+priv struct EncodeIntoSample {
+    pub host: str
+    pub port: u64
+}
+
+test "encode_into appends identical TOML" {
+    let s = EncodeIntoSample { host: "127.0.0.1", port: 8080 }
+    let buf = std.bytes.Bytes.new()
+    encode_into(s, mut buf)?
+    assert buf.into_str_lossy() == encode(s)?
+}

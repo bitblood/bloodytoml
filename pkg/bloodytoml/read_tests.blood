@@ -96,3 +96,11 @@ test "a name that leads through a value fails, also when the end may be missing"
     assert message_of(try root.i64_or("server.ports.x", 1)) == "line 6, column 9: `server.ports`: expected a table, found an array"
     assert message_of(try root.i64_or("server..x", 1)) == "line 1, column 8: `server..x`: this is not a name such as `server.ports[2]`"
 }
+
+test "Node.datetime_or returns present value or fallback" {
+    let fallback = DateTime.from_date(std.time.Date { year: 2026, month: 1, day: 1 })
+    let present = DateTime.from_date(std.time.Date { year: 2026, month: 6, day: 15 })
+    let doc = parse("created = 2026-06-15\n")?
+    assert doc.root().datetime_or("created", fallback)? == present
+    assert doc.root().datetime_or("missing", fallback)? == fallback
+}

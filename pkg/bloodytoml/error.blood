@@ -1,7 +1,7 @@
 /// Reads, writes, changes and formats TOML 1.1 and 1.0.
 ///
 /// - [[parse]] reads a text into a [[Doc]], and [[decode]] into a type of your own.
-/// - [[emit]] writes a [[Value]], and [[encode]] a type of your own.
+/// - [[emit]] writes a [[Table]], and [[encode]] a type of your own.
 /// - [[Editor]] changes a text and keeps its comments, and [[format]] tidies one.
 namespace bloodytoml
 
@@ -104,6 +104,27 @@ impl Show for Error {
         if !e.key.is_empty() { out.push("`${e.key}`: ") }
         out.push(e.kind.explain())
     }
+}
+
+/// Formats this error with the offending line from `text` and a caret at `e.column`.
+pub fn Error.show_in(e: Error, text: [u8]) -> str {
+    let out = "${e}"
+    if text.is_empty() || e.line == 0 { return out }
+    let pos = std.num.min(e.offset, text.len())
+    let start = pos
+    while start > 0 && text[start - 1] != '\n' { start -= 1 }
+    let end = pos
+    while end < text.len() && text[end] != '\n' { end += 1 }
+    if end > start && text[end - 1] == '\r' { end -= 1 }
+    let line_str = std.text.from_utf8_lossy(text[start..end])
+    let num = "${e.line}"
+    let pad = ""
+    for _ in 0..num.len() { pad.push(" ") }
+    out.push("\n${num} | ${line_str}\n${pad} | ")
+    let caret_col = if e.column > 0 { e.column - 1 } else { 0 }
+    for _ in 0..caret_col { out.push(" ") }
+    out.push("^")
+    out
 }
 
 /// One sentence without a full stop.

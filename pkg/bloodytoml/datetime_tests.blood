@@ -167,3 +167,29 @@ test "validate_datetime_bytes agrees with DateTime.parse across valid, leap, v1.
         assert validate_datetime_bytes(hhmm, 0, hhmm.len(), .V1_1)
     }
 }
+
+test "DateTime programmatic constructors and form predicates" {
+    let date = std.time.Date { year: 2026, month: 5, day: 17 }
+    let time = std.time.TimeOfDay { hour: 9, minute: 30, second: 15, nano: 0 }
+
+    let d = DateTime.from_date(date)
+    assert d.is_date() && !d.is_time() && !d.is_local() && !d.is_offset()
+    assert "${d}" == "2026-05-17"
+
+    let t = DateTime.from_time(time)
+    assert t.is_time() && !t.is_date()
+    assert "${t}" == "09:30:15"
+
+    let l = DateTime.from_local(date, time)
+    assert l.is_local() && !l.is_offset()
+    assert "${l}" == "2026-05-17T09:30:15"
+
+    let o = DateTime.from_offset(date, time, 120)
+    assert o.is_some()
+    if o is .Some(dt) {
+        assert dt.is_offset() && dt.offset() == .Some(120)
+        assert "${dt}" == "2026-05-17T09:30:15+02:00"
+    }
+    assert DateTime.from_offset(date, time, 1440).is_none()
+    assert DateTime.from_offset(date, time, -1440).is_none()
+}

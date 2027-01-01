@@ -141,6 +141,12 @@ pub fn Node.u64_or(n: Node, name: str, fallback: u64) -> u64 fails { Error } { n
 /// something else, see [[Node.need]].
 pub fn Node.f64_or(n: Node, name: str, fallback: f64) -> f64 fails { Error } { n.opt_f64(name)? ?? fallback }
 
+/// A date, time, or date-time, or `fallback` when it is missing. Fails when it is something else, see
+/// [[Node.need]].
+pub fn Node.datetime_or(n: Node, name: str, fallback: DateTime) -> DateTime fails { Error } {
+    n.opt_datetime(name)? ?? fallback
+}
+
 /// The node at the end of a name, or nothing when a part of the name is missing.
 @overflow(wrap)
 priv fn opt_node(n: Node, name: str) -> Option<Node> from { n } fails { Error } {

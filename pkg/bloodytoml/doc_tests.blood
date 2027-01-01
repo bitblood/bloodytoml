@@ -220,3 +220,13 @@ test "a key of any length is found, and its neighbours are not" {
         }
     }
 }
+
+test "Node.is_empty distinguishes empty and non-empty containers" {
+    let doc = parse("empty_arr = []\nfilled = [1]\nempty_tbl = {}\n[sec]\na = 1\n")?
+    assert !doc.root().is_empty()
+    assert doc.root().need("empty_arr")?.is_empty()
+    assert !doc.root().need("filled")?.is_empty()
+    assert doc.root().need("empty_tbl")?.is_empty()
+    assert !doc.root().need("sec")?.is_empty()
+    assert doc.root().need("sec.a")?.is_empty()
+}

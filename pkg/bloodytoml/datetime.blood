@@ -27,6 +27,40 @@ pub fn DateTime.parse(text: str) -> Option<DateTime> {
     if end == text.len() { .Some(value) } else { .None }
 }
 
+/// Builds a TOML local date (`YYYY-MM-DD`).
+pub fn DateTime.from_date(date: std.time.Date) -> DateTime {
+    DateTime { form: .Date, date: date, time: std.time.TimeOfDay { hour: 0, minute: 0, second: 0, nano: 0 }, leap: false, offset: 0 }
+}
+
+/// Builds a TOML local time (`HH:MM:SS`).
+pub fn DateTime.from_time(time: std.time.TimeOfDay) -> DateTime {
+    DateTime { form: .Time, date: std.time.Date { year: 0, month: 1, day: 1 }, time: time, leap: false, offset: 0 }
+}
+
+/// Builds a TOML local date-time (`YYYY-MM-DDTHH:MM:SS`).
+pub fn DateTime.from_local(date: std.time.Date, time: std.time.TimeOfDay) -> DateTime {
+    DateTime { form: .Local, date: date, time: time, leap: false, offset: 0 }
+}
+
+/// Builds a TOML offset date-time (`YYYY-MM-DDTHH:MM:SS±HH:MM`). Returns `.None` if `offset_minutes`
+/// is outside the TOML range (`-1439..=1439`, i.e. ±23:59).
+pub fn DateTime.from_offset(date: std.time.Date, time: std.time.TimeOfDay, offset_minutes: i64) -> Option<DateTime> {
+    if offset_minutes < -1439 || offset_minutes > 1439 { return .None }
+    .Some(DateTime { form: .Offset, date: date, time: time, leap: false, offset: offset_minutes })
+}
+
+/// Whether this is an offset date-time.
+pub fn DateTime.is_offset(d: DateTime) -> bool { d.form == .Offset }
+
+/// Whether this is a local date-time.
+pub fn DateTime.is_local(d: DateTime) -> bool { d.form == .Local }
+
+/// Whether this is a local date without a time.
+pub fn DateTime.is_date(d: DateTime) -> bool { d.form == .Date }
+
+/// Whether this is a local time without a date.
+pub fn DateTime.is_time(d: DateTime) -> bool { d.form == .Time }
+
 /// Nothing for a time alone.
 pub fn DateTime.date(d: DateTime) -> Option<std.time.Date> { if d.form == .Time { .None } else { .Some(d.date) } }
 

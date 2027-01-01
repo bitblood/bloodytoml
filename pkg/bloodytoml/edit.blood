@@ -84,6 +84,7 @@ pub struct Editor {
     priv options: Options
 }
 
+/// Opens `text` for format- and comment-preserving edits.
 pub fn Editor.open(text: str, options: Options = Options {}) -> Editor fails { Error } {
     Editor { doc: parse(text, options)?, spare: Doc.new(), options: options }
 }
@@ -93,6 +94,25 @@ pub fn Editor.root(e: Editor) -> Node from { e } { e.doc.root() }
 
 /// The text as it is now.
 pub fn Editor.text(e: Editor) -> str { text_of(e.doc.raw()) }
+
+/// Borrows the raw UTF-8 bytes of the edited text without copying.
+pub fn Editor.raw(e: Editor) -> [u8] from { e } { e.doc.raw() }
+
+/// Consumes the editor and returns its already-parsed [[Doc]] without re-parsing.
+pub fn Editor.into_doc(move e: Editor) -> Doc { move e.doc }
+
+/// Runs `body` as an atomic multi-step edit transaction: if `body` fails, every edit made inside
+/// `body` is rolled back and the editor text is restored byte-for-byte.
+pub fn Editor.batch(mut e: Editor, body: (mut Editor) -> () fails E) -> () fails E {
+    let saved = e.doc.raw().to_vec()
+    errdefer {
+        match try e.doc.parse_into(saved.view_of(), e.options) {
+            .Ok(()) => ()
+            .Err(_) => ()
+        }
+    }
+    body(mut e)?
+}
 
 /// Gives a value to a name. When it holds this value already, nothing changes, however it is written.
 /// An old value is replaced where it stands, and the comment behind it stays.

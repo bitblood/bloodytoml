@@ -145,6 +145,16 @@ pub fn Value.as_f64(v: Value) -> Option<f64> {
 /// A date, a time or both. Nothing for other kinds.
 pub fn Value.as_datetime(v: Value) -> Option<DateTime> { if v is .DateTime { value } { .Some(value) } else { .None } }
 
+/// Borrows the underlying [[Table]] when this value is a table.
+pub fn Value.as_table(v: Value) -> Option<view Table> from { v } {
+    if v is .Table { table } { .Some(table) } else { .None }
+}
+
+/// Borrows the elements slice when this value is an array.
+pub fn Value.as_array(v: Value) -> Option<[Value]> from { v } {
+    if v is .Array { items } { .Some(items.view_of()) } else { .None }
+}
+
 /// Elements of an array or keys of a table. 0 for everything else.
 pub fn Value.len(v: Value) -> u64 {
     match v {
@@ -154,8 +164,11 @@ pub fn Value.len(v: Value) -> u64 {
     }
 }
 
+/// Whether this array or table has no entries (also true for scalars).
+pub fn Value.is_empty(v: Value) -> bool { v.len() == 0 }
+
 /// The element of an array, or the value of a table's key, by its place.
-pub fn Value.at(v: Value, index: u64) -> Option<view Value> from { v } {
+pub fn Value.at(v: Value, index: u64 = 0) -> Option<view Value> from { v } {
     match v {
         .Array { items } => items.get_view(index)
         .Table { table } => if index < table.entries.len() { .Some(table.entries[index].value) } else { .None }
@@ -213,12 +226,13 @@ priv fn name_error(name: str, at: u64) -> Error {
 }
 
 /// Changes the table under this value in place. Answers whether there is one.
-pub fn Value.modify_table(mut v: Value, change: (mut Table) -> ()) -> bool {
+pub fn Value.modify_table(mut v: Value, change: (mut Table) -> () fails E) -> bool fails E {
     if !(v is .Table { .. }) { return false }
     match move std.mem.replace(mut v, .Bool(false)) {
         .Table { table } => {
             let own = move table
-            change(mut own)
+            errdefer { v = .Table(move own) }
+            change(mut own)?
             v = .Table(move own)
         }
         other => v = move other
@@ -227,12 +241,13 @@ pub fn Value.modify_table(mut v: Value, change: (mut Table) -> ()) -> bool {
 }
 
 /// Changes the elements of the array under this value in place. Answers whether there is one.
-pub fn Value.modify_array(mut v: Value, change: (mut Vec<Value>) -> ()) -> bool {
+pub fn Value.modify_array(mut v: Value, change: (mut Vec<Value>) -> () fails E) -> bool fails E {
     if !(v is .Array { .. }) { return false }
     match move std.mem.replace(mut v, .Bool(false)) {
         .Array { items } => {
             let own = move items
-            change(mut own)
+            errdefer { v = .Array(move own) }
+            change(mut own)?
             v = .Array(move own)
         }
         other => v = move other

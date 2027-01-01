@@ -4,6 +4,9 @@ namespace bloodytoml
 /// Everything as JSON, see [[Node.to_json]].
 pub fn Doc.to_json(doc: Doc) -> str { doc.root().to_json() }
 
+/// Adds the JSON of [[Doc.to_json]] at the end of `out`.
+pub fn Doc.to_json_into(doc: Doc, mut out: std.bytes.Bytes) { doc.root().to_json_into(mut out) }
+
 /// This node and all below it as JSON.
 ///
 /// JSON has no word for some values of TOML. A date or time becomes a string with the text of TOML 1.0,

@@ -222,6 +222,9 @@ pub fn Node.len(n: Node) -> u64 {
     }
 }
 
+/// Whether this array or table has no entries (also true for scalars).
+pub fn Node.is_empty(n: Node) -> bool { n.len() == 0 }
+
 /// The element of an array, or the value of a table's key, by its place in the text.
 pub fn Node.at(n: Node, index: u64 = 0) -> Option<Node> from { n } {
     if index >= n.len() { return .None }
