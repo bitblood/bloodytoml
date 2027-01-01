@@ -15,13 +15,10 @@ priv enum Step {
 @derive(Copy, Eq)
 priv struct BadName { priv at: u64 }
 
+@overflow(wrap)
 priv fn steps_of(name: str) -> Vec<Step> fails { BadName } {
     let steps: Vec<Step> = []
     let b: [u8] = name
-    let store = new_store()
-    let marks = Marks { key_ends: [], text_stops: [] }
-    mark_text(mut marks, b)
-    let s = source_of(marks, b)
     let at: u64 = 0
     while at < b.len() {
         if b[at] == '[' {
@@ -37,15 +34,79 @@ priv fn steps_of(name: str) -> Vec<Step> fails { BadName } {
             if b[at] != '.' { fail BadName { at: at } }
             at += 1
         }
-        let (key, end) = read_key(mut store, s, at, .V1_1) catch { Stop { .. } => fail BadName { at: at } }
-        steps.push(.Key(text_of(name_bytes(store, b, key))))
+        let (key, end) = scan_path_key(b, at)?
+        steps.push(.Key(move key))
         at = end
     }
     if steps.is_empty() { fail BadName { at: 0 } }
     steps
 }
 
+@overflow(wrap)
+priv fn scan_path_key(b: [u8], at: u64) -> (str, u64) fails { BadName } {
+    if at >= b.len() { fail BadName { at: at } }
+    let c = b[at]
+    if is_bare_byte(c) {
+        let end = at + 1
+        while end < b.len() && is_bare_byte(b[end]) { end += 1 }
+        return (text_of(b[at..end]), end)
+    }
+    if c == '\'' {
+        if at + 2 < b.len() && b[at + 1] == '\'' && b[at + 2] == '\'' { fail BadName { at: at } }
+        let i = at + 1
+        while i < b.len() {
+            let ch = b[i]
+            if ch == '\'' { return (text_of(b[at + 1..i]), i + 1) }
+            if is_control(ch) { fail BadName { at: at } }
+            i += 1
+        }
+        fail BadName { at: at }
+    }
+    if c == '"' { return scan_basic_path_key(b, at)? }
+    fail BadName { at: at }
+}
+
+@overflow(wrap)
+priv fn scan_basic_path_key(b: [u8], open: u64) -> (str, u64) fails { BadName } {
+    if open + 2 < b.len() && b[open + 1] == '"' && b[open + 2] == '"' { fail BadName { at: open } }
+    let i = open + 1
+    while i < b.len() {
+        let ch = b[i]
+        if ch == '"' { return (text_of(b[open + 1..i]), i + 1) }
+        if ch == '\\' { return scan_escaped_path_key(b, open, i)? }
+        if is_control(ch) { fail BadName { at: open } }
+        i += 1
+    }
+    fail BadName { at: open }
+}
+
+@cold
+@overflow(wrap)
+priv fn scan_escaped_path_key(b: [u8], open: u64, first_esc: u64) -> (str, u64) fails { BadName } {
+    let buf: Vec<u8> = []
+    let from = open + 1
+    let i = first_esc
+    while i < b.len() {
+        let ch = b[i]
+        if ch == '"' {
+            buf.push_bytes(b[from..i])
+            return (text_of(buf.view_of()), i + 1)
+        }
+        if ch == '\\' {
+            buf.push_bytes(b[from..i])
+            i = take_escape(mut buf, b, i, .V1_1) catch { Stop { .. } => fail BadName { at: open } }
+            from = i
+        } else if is_control(ch) {
+            fail BadName { at: open }
+        } else {
+            i += 1
+        }
+    }
+    fail BadName { at: open }
+}
+
 /// The node one step further. Nothing when there is none, also below a value that is no table.
+@overflow(wrap)
 priv fn step_from(store: Store, src: [u8], id: u32, step: Step) -> Option<u32> {
     let node = Node { store: store, src: src, id: id }
     match step {
@@ -81,11 +142,14 @@ pub fn quote_key(key: str) -> str {
     text_of(out)
 }
 
+@inline
+@overflow(wrap)
 priv fn is_bare(key: [u8]) -> bool {
     for i in 0..key.len() { if !is_bare_byte(key[i]) { return false } }
     !key.is_empty()
 }
 
+@inline(always)
 priv fn is_bare_byte(c: u8) -> bool {
     (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-'
 }
@@ -95,33 +159,40 @@ priv fn push_key(mut out: std.bytes.Bytes, key: [u8]) {
 }
 
 /// Writes a string in double quotes on one line.
+@overflow(wrap)
 priv fn push_basic(mut out: std.bytes.Bytes, text: [u8]) {
     out.push_byte('"')
+    let from: u64 = 0
     for i in 0..text.len() {
         let c = text[i]
-        if c == '"' || c == '\\' {
-            out.push_byte('\\')
-            out.push_byte(c)
-        } else if c == '\n' {
-            out.push_str("\\n")
-        } else if c == '\t' {
-            out.push_str("\\t")
-        } else if c == '\r' {
-            out.push_str("\\r")
-        } else if c < 0x20 || c == 0x7F {
-            out.push_str("\\u00")
-            out.push_byte(hex_digit(c >> 4))
-            out.push_byte(hex_digit(c & 15))
-        } else {
-            out.push_byte(c)
+        if c == '"' || c == '\\' || c < 0x20 || c == 0x7F {
+            if i > from { out.push_bytes(text[from..i]) }
+            if c == '"' || c == '\\' {
+                out.push_byte('\\')
+                out.push_byte(c)
+            } else if c == '\n' {
+                out.push_str("\\n")
+            } else if c == '\t' {
+                out.push_str("\\t")
+            } else if c == '\r' {
+                out.push_str("\\r")
+            } else {
+                out.push_str("\\u00")
+                out.push_byte(hex_digit(c >> 4))
+                out.push_byte(hex_digit(c & 15))
+            }
+            from = i + 1
         }
     }
+    if from < text.len() { out.push_bytes(text[from..text.len()]) }
     out.push_byte('"')
 }
 
+@overflow(wrap)
 priv fn hex_digit(value: u8) -> u8 { if value < 10 { '0' + value } else { 'A' + (value - 10) } }
 
 /// Full name of a node of a complete document.
+@overflow(wrap)
 priv fn path_to(store: Store, src: [u8], id: u32) -> str {
     if id == 0 { return "" }
     let depth: u64 = 0

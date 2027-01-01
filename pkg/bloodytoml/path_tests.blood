@@ -40,11 +40,19 @@ test "path names a node so that find gets it again" {
 test "find refuses a name that is not written right and points into the name" {
     let doc = parse("[s]\na = 1")?
     let root = doc.root()
-    for name in ["", ".", "a.", "a..b", ".a", "a[", "a[x]", "a]b", "a b"] {
+    for name in ["", ".", "a.", "a..b", ".a", "a[", "a[x]", "a]b", "a b", "\"\"\"a\"\"\"", "'''a'''", "\"a\nb\"", "'a\nb'", "\"a\\q\""] {
         assert (try root.find(name)) is .Err(Error { kind: .BadName, .. })
     }
     let .Some(s) = root.get("s") else { fail std.NotFound {} }
     let .Err(e) = try s.find("a.\"é\"..b") else { fail std.NotFound {} }
     assert e == Error { kind: .BadName, key: "a.\"é\"..b", line: 1, column: 7, offset: 7 }
     assert (try doc.to_table().find("a.\"é\"..b")) == .Err(e)
+}
+
+test "find handles escaped and empty quoted keys" {
+    let doc = parse("[\"\"]\n\"a\\nb\" = 7\n'c\\d' = 9\n")?
+    let root = doc.root()
+    assert int_at(root, "\"\".\"a\\nb\"")? == .Some(7)
+    assert int_at(root, "''.'c\\d'")? == .Some(9)
+    assert int_at(root, "\"\".\"a\\x0ab\"")? == .Some(7)
 }

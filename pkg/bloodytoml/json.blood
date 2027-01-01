@@ -9,13 +9,16 @@ pub fn Doc.to_json(doc: Doc) -> str { doc.root().to_json() }
 /// JSON has no word for some values of TOML. A date or time becomes a string with the text of TOML 1.0,
 /// and `inf` and `nan` become `null`.
 pub fn Node.to_json(n: Node) -> str {
-    let out = std.bytes.Bytes.new()
+    let cap = if n.id == 0 { n.src.len() } else { n.raw().len() }
+    let out = std.bytes.Bytes.with_capacity(cap)
     n.to_json_into(mut out)
     out.into_str_lossy()
 }
 
 /// Adds the text of [[Node.to_json]] at the end of `out`.
 pub fn Node.to_json_into(n: Node, mut out: std.bytes.Bytes) {
+    let cap = if n.id == 0 { n.src.len() } else { n.raw().len() }
+    out.reserve(cap)
     let w = JsonWriter { out: std.mem.take(mut out), marked: false, tracked: false, marks: [] }
     let _ = write_json(mut w, n, std.u64.MAX)
     out = move w.out
@@ -56,12 +59,14 @@ priv fn open_json(n: Node) -> OpenJson {
 
 /// Writes a node and all below it. Answers the first one that is an array or table inside more than
 /// `max_depth` others, and stops there.
+@overflow(wrap)
 priv fn write_json(mut w: JsonWriter, n: Node, max_depth: u64) -> Option<u32> {
-    if !(n.is_array() || n.is_table()) {
+    let root_kind = n.store.nodes[n.id.to_u64()].kind
+    if root_kind != .Array && root_kind != .Table {
         w.plain(n)
         return .None
     }
-    let around: Vec<OpenJson> = []
+    let around: Vec<OpenJson> = Vec.with_capacity(8)
     let here = open_json(n)
     let first = true
     w.out.push_byte(if here.is_table { '{' } else { '[' })
@@ -78,15 +83,27 @@ priv fn write_json(mut w: JsonWriter, n: Node, max_depth: u64) -> Option<u32> {
         here.next += 1
         if !first { w.out.push_byte(',') }
         if w.tracked { w.marks.push(JsonMark { at: w.out.len(), id: id }) }
+        let child_rec = n.store.nodes[id.to_u64()]
         let child = Node { store: n.store, src: n.src, id: id }
         if here.is_table {
-            std.json.push_str_bytes(mut w.out, key_of(n.store, n.src, id))
-            w.out.push_byte(':')
+            if child_rec.flags & (KEY_QUOTED | KEY_STORED) == 0 {
+                let start = child_rec.key_at.to_u64()
+                let key = n.src[start..start + child_rec.key_len.to_u64()]
+                let _ = w.out.write_spare(key.len() + 3, { mut s =>
+                    s.push('"')
+                    s.push_bytes(key)
+                    s.push('"')
+                    s.push(':')
+                })
+            } else {
+                std.json.push_str_bytes(mut w.out, name_bytes(n.store, n.src, name_of(child_rec)))
+                w.out.push_byte(':')
+            }
         }
-        if child.is_array() || child.is_table() {
+        if child_rec.kind == .Array || child_rec.kind == .Table {
             if around.len() + 1 >= max_depth { return .Some(id) }
             around.push(here)
-            here = open_json(child)
+            here = OpenJson { id: id, is_table: child_rec.kind == .Table, next: 0, end: count_of(child_rec).to_u64() }
             first = true
             w.out.push_byte(if here.is_table { '{' } else { '[' })
         } else {
@@ -97,19 +114,43 @@ priv fn write_json(mut w: JsonWriter, n: Node, max_depth: u64) -> Option<u32> {
 }
 
 /// Everything but an array or a table.
+@overflow(wrap)
 priv fn JsonWriter.plain(mut w: JsonWriter, n: Node) {
-    if n.as_str_bytes() is .Some(bytes) { std.json.push_str_bytes(mut w.out, bytes) }
-    if n.as_i64() is .Some(number) { w.out.push_i64(number) }
-    if n.as_bool() is .Some(yes) { w.out.push_str(if yes { "true" } else { "false" }) }
-    if n.is_float() { w.float(n) }
+    let rec = n.store.nodes[n.id.to_u64()]
+    match rec.kind {
+        .Str => {
+            let from = first_of(rec.bits).to_u64()
+            let to = from + second_of(rec.bits).to_u64()
+            let bytes = if has(rec, TEXT_STORED) { n.store.text.view_of()[from..to] } else { n.src[from..to] }
+            std.json.push_str_bytes(mut w.out, bytes)
+        }
+        .Int => {
+            if rec.bits == 0 {
+                w.out.push_byte('0')
+            } else if rec.style == .Plain && is_json_number(n.raw()) {
+                w.out.push_bytes(n.raw())
+            } else {
+                w.out.push_i64(rec.bits.cast_signed())
+            }
+        }
+        .Bool => w.out.push_str(if rec.bits == 1 { "true" } else { "false" })
+        .Float => w.float(n)
+        .DateTime => w.datetime(n)
+        .Array | .Table => ()
+    }
+}
+
+@cold
+priv fn JsonWriter.datetime(mut w: JsonWriter, n: Node) {
     if n.as_datetime() is .Some(moment) {
         let text = "${moment}"
         if w.marked { w.out.push_str(marked_string(text)) } else { std.json.push_str(mut w.out, text) }
     }
 }
 
+@overflow(wrap)
 priv fn JsonWriter.float(mut w: JsonWriter, n: Node) {
-    let number = n.as_f64() ?? 0.0
+    let number = std.f64.from_bits(n.store.nodes[n.id.to_u64()].bits)
     if !number.is_finite() {
         w.out.push_str(if w.marked { marked_number(number) } else { "null" })
     } else if is_json_number(n.raw()) {
@@ -119,11 +160,14 @@ priv fn JsonWriter.float(mut w: JsonWriter, n: Node) {
     }
 }
 
-/// Whether a float of TOML is written the same way in JSON.
+/// Whether a number of TOML is written the same way in JSON.
+@inline
+@overflow(wrap)
 priv fn is_json_number(raw: [u8]) -> bool { raw[0] != '+' && std.bytes.find_byte(raw, 0, raw.len(), '_') == raw.len() }
 
 /// A number that no type of [[std.json]] takes, because it is too large, but that is still JSON. So it
 /// can be skipped, and only [[Value]] knows what it means.
+@cold
 priv fn marked_number(number: f64) -> str {
     let negative = std.f64.to_bits(number) >> 63 == 1
     if number.is_nan() { return if negative { "-1e+09999" } else { "1e+09999" } }
@@ -131,6 +175,7 @@ priv fn marked_number(number: f64) -> str {
 }
 
 /// What [[marked_number]] wrote.
+@cold
 priv fn number_of_mark(raw: [u8]) -> Option<f64> {
     if raw.len() < 8 || raw.len() > 9 { return .None }
     for number in [std.f64.INFINITY, -std.f64.INFINITY, std.f64.NAN, -std.f64.NAN] {
@@ -142,6 +187,7 @@ priv fn number_of_mark(raw: [u8]) -> Option<f64> {
 /// A date, a time, `inf` or `nan` as a JSON string. The first character is written as an escape. Every
 /// reader of JSON sees the same text, but no writer does that to a letter or a digit, so
 /// [[Value.from_json]] can tell it from a string.
+@cold
 priv fn marked_string(text: str) -> str {
     let out = std.bytes.Bytes.new()
     out.push_str("\"\\u00")
@@ -152,11 +198,14 @@ priv fn marked_string(text: str) -> str {
 }
 
 /// Whether the first character of a JSON string, without its quote, is written as [[marked_string]] does.
+@inline
+@overflow(wrap)
 priv fn is_marked(raw: [u8]) -> bool {
     raw.len() > 6 && raw[0] == '\\' && std.bytes.eq(raw[1..4], "u00") && raw[4] >= '2' && raw[4] < '7'
 }
 
 /// The value of a text that was marked. A string when it is none.
+@cold
 priv fn value_of_mark(move text: str) -> Value {
     if DateTime.parse(text) is .Some(moment) { return .DateTime(moment) }
     match text {
@@ -201,6 +250,7 @@ impl Show for EncodeError {
 }
 
 /// One sentence without a full stop.
+@cold
 pub fn EncodeErrorKind.explain(kind: EncodeErrorKind) -> str {
     match kind {
         .NotATable => "only a table can be a document"
@@ -286,6 +336,7 @@ priv fn json_reader(bytes: [u8], around: u64, marks: JsonMarks) -> JsonReader fr
 }
 
 /// The name of the value that comes next.
+@cold
 priv fn JsonReader.name(r: JsonReader) -> str {
     let out = std.bytes.Bytes.new()
     for i in 0..r.open.len() {
@@ -309,6 +360,7 @@ priv fn JsonReader.name(r: JsonReader) -> str {
 }
 
 /// Reads one value and leaves the rest of the text.
+@overflow(wrap)
 priv fn JsonReader.value(mut r: JsonReader) -> Value fails { std.json.Bad, Unsayable } {
     loop {
         let kind = r.pull.peek_kind()?
@@ -330,6 +382,7 @@ priv fn JsonReader.value(mut r: JsonReader) -> Value fails { std.json.Bad, Unsay
     }
 }
 
+@overflow(wrap)
 priv fn JsonReader.enter(mut r: JsonReader, is_table: bool) fails { std.json.Bad, Unsayable } {
     if r.around + r.open.len() >= std.json.MAX_DEPTH {
         fail Unsayable { kind: .TooDeep { max: std.json.MAX_DEPTH }, at: std.json.skip_ws(r.bytes, r.pull.offset()) }
@@ -339,6 +392,7 @@ priv fn JsonReader.enter(mut r: JsonReader, is_table: bool) fails { std.json.Bad
 }
 
 /// Takes a `null` and marks the key it belongs to as omitted after duplicate checking.
+@cold
 priv fn JsonReader.leave_out(mut r: JsonReader) fails { std.json.Bad, Unsayable } {
     let at = std.json.skip_ws(r.bytes, r.pull.offset())
     r.pull.read_null()?
@@ -347,6 +401,7 @@ priv fn JsonReader.leave_out(mut r: JsonReader) fails { std.json.Bad, Unsayable 
 }
 
 /// Everything but an array or an object.
+@overflow(wrap)
 priv fn JsonReader.plain(mut r: JsonReader, kind: std.json.Kind) -> Value fails { std.json.Bad, Unsayable } {
     if kind == .Bool { return .Bool(r.pull.read_bool()?) }
     let at = std.json.skip_ws(r.bytes, r.pull.offset())
@@ -367,12 +422,15 @@ priv fn JsonReader.plain(mut r: JsonReader, kind: std.json.Kind) -> Value fails 
 }
 
 /// Whether a number of JSON has neither a fraction nor an exponent.
+@inline
+@overflow(wrap)
 priv fn json_integer(raw: [u8]) -> bool {
     for i in 0..raw.len() { if raw[i] == '.' || raw[i] == 'e' || raw[i] == 'E' { return false } }
     true
 }
 
 /// Puts a value into the innermost array or object, of which there has to be one.
+@overflow(wrap)
 priv fn JsonReader.put(mut r: JsonReader, move value: Value) {
     if r.open[r.open.len() - 1].is_table {
         let last = r.entries.len() - 1
@@ -383,6 +441,7 @@ priv fn JsonReader.put(mut r: JsonReader, move value: Value) {
 }
 
 /// Goes on to the next value of the innermost array or object. Answers whether there is one.
+@overflow(wrap)
 priv fn JsonReader.next(mut r: JsonReader) -> bool fails { std.json.Bad } {
     if !r.open[r.open.len() - 1].is_table { return r.pull.next_elem_kind()?.is_some() }
     let .Some(key) = r.pull.next_field_key_bytes(mut r.scratch)? else { return false }
@@ -393,17 +452,20 @@ priv fn JsonReader.next(mut r: JsonReader) -> bool fails { std.json.Bad } {
 }
 
 /// The innermost array or object, which is complete, as a value.
+@overflow(wrap)
 priv fn JsonReader.close(mut r: JsonReader) -> Value fails { Unsayable } {
     let part = r.open[r.open.len() - 1]
     if !part.is_table {
         r.open.truncate(r.open.len() - 1)
         return .Array(last_ones(mut r.items, part.first))
     }
-    let omitted = last_ones(mut r.omitted, part.first)
+    let has_omitted = for i in part.first..r.omitted.len() {
+        if r.omitted[i] { break true }
+    } else {
+        false
+    }
     let table = table_of(last_ones(mut r.entries, part.first))
-    let has_omitted = false
     for i in 0..table.entries.len() {
-        if omitted[i] { has_omitted = true }
         // A key that is there twice is found in one of its places only.
         if place_of_key(table, table.entries[i].key) == .Some(i) { continue }
         r.entries.push(Entry { key: table.entries[i].key.clone(), value: .Bool(false) })
@@ -411,20 +473,22 @@ priv fn JsonReader.close(mut r: JsonReader) -> Value fails { Unsayable } {
     }
     if has_omitted {
         let kept: u64 = 0
-        for i in 0..omitted.len() {
-            if omitted[i] { continue }
+        for i in 0..table.entries.len() {
+            if r.omitted[part.first + i] { continue }
             if i != kept { table.entries.swap(i, kept) }
             kept += 1
         }
         table.entries.truncate(kept)
         index_keys(mut table)
     }
+    r.omitted.truncate(part.first)
     r.places.truncate(part.first)
     r.open.truncate(r.open.len() - 1)
     .Table(move table)
 }
 
 /// Takes all from `first` on, into a list of just that size.
+@overflow(wrap)
 priv fn last_ones<T>(mut all: Vec<T>, first: u64) -> Vec<T> {
     let ones: Vec<T> = Vec.with_capacity(all.len() - first)
     while all.len() > first { if move all.try_pop() is .Some(one) { ones.push(move one) } }
@@ -500,14 +564,52 @@ impl std.Json for Value {
 
     fn from_json(bytes: [u8], mut at: u64) -> Value fails { std.json.Bad } { std.Json.from_json_at(bytes, mut at, 0)? }
 
+    @overflow(wrap)
     fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Value fails { std.json.Bad } {
         let from_toml = std.bytes.starts_with(bytes, TOML_JSON_TAG)
         let start = std.json.skip_ws(bytes, at)
         let end = bytes.len()
-        // An array or object ends itself. The reader has to be told where anything else ends.
-        if start < end && bytes[start] != '[' && bytes[start] != '{' {
-            end = start
-            std.json.skip_value_at(bytes, mut end, depth)?
+        if start < end {
+            let c = bytes[start]
+            if c == '"' {
+                let marked = is_marked(bytes[start + 1..])
+                let text = std.json.get_str(bytes, mut at)?
+                return if marked { value_of_mark(move text) } else { .Str(move text) }
+            }
+            if c == 't' && start + 4 <= end && std.bytes.eq(bytes[start..start + 4], "true") {
+                at = start + 4
+                return .Bool(true)
+            }
+            if c == 'f' && start + 5 <= end && std.bytes.eq(bytes[start..start + 5], "false") {
+                at = start + 5
+                return .Bool(false)
+            }
+            if c == '-' || (c >= '0' && c <= '9') {
+                let num_end = start
+                std.json.skip_value_at(bytes, mut num_end, depth)?
+                let raw = bytes[start..num_end]
+                if json_integer(raw) {
+                    if (try std.num.parse_i64_bytes(raw)).ok() is .Some(number) {
+                        at = num_end
+                        return .Int(number)
+                    }
+                    fail bad_json(.NumberTooLarge, start)
+                }
+                if from_toml {
+                    if number_of_mark(raw) is .Some(number) {
+                        at = num_end
+                        return .Float(number)
+                    }
+                }
+                let number = std.num.parse_f64_bytes(raw) ?? std.f64.INFINITY
+                if !number.is_finite() { fail bad_json(.NumberTooLarge, start) }
+                at = num_end
+                return .Float(number)
+            }
+            if c != '[' && c != '{' {
+                end = start
+                std.json.skip_value_at(bytes, mut end, depth)?
+            }
         }
         let r = json_reader(bytes[start..end], depth, if from_toml { .All } else { .Strings })
         let value = r.value() catch {
@@ -521,11 +623,13 @@ impl std.Json for Value {
     fn absent() -> Value fails { std.json.Bad } { fail bad_absent("a value") }
 }
 
+@cold
 priv fn bad_absent(what: str) -> std.json.Bad {
     std.json.Bad { at: 0, field: .None, expected: what.clone(), found: .Missing }
 }
 
 /// What [[std.json]] says instead of an [[EncodeError]].
+@cold
 priv fn bad_json(kind: EncodeErrorKind, at: u64) -> std.json.Bad {
     let (expected, found): (str, std.json.Token) = match kind {
         .Null => ("a value other than null", .Null)

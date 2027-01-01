@@ -25,7 +25,7 @@ pub struct EmitOptions {
 /// plain value is written in its place, without a header: as `a = { b = 1 }`, or as `a.b = 1` for each
 /// key when one line is too short. To get headers for all tables, insert the plain values first.
 pub fn emit(table: Table, options: EmitOptions = EmitOptions {}) -> str {
-    let out = std.bytes.Bytes.new()
+    let out = std.bytes.Bytes.with_capacity(table.len() * 16)
     emit_into(table, mut out, options)
     out.into_str_lossy()
 }
@@ -46,7 +46,8 @@ pub fn Doc.emit_into(doc: Doc, mut out: std.bytes.Bytes, options: EmitOptions = 
 
 /// A table as a document of its own, see [[emit]]. Any other value the way it stands after `=`.
 pub fn Node.emit(n: Node, options: EmitOptions = EmitOptions {}) -> str {
-    let out = std.bytes.Bytes.new()
+    let cap = if n.id == 0 { n.src.len() } else { n.raw().len() }
+    let out = std.bytes.Bytes.with_capacity(cap)
     write_tree(mut out, n, options)
     out.into_str_lossy()
 }
@@ -175,6 +176,8 @@ priv fn push_inline_table(mut out: std.bytes.Bytes, table: Table) {
     let _ = push_flat_branch(mut out, Branch.All { table: table }, std.u64.MAX, false)
 }
 
+@inline
+@overflow(wrap)
 priv fn push_flat_scalar(mut out: std.bytes.Bytes, look: Look, stop: u64, tall: bool) -> bool {
     match look {
         .Text { bytes } => {
@@ -190,6 +193,18 @@ priv fn push_flat_scalar(mut out: std.bytes.Bytes, look: Look, stop: u64, tall: 
     out.len() <= stop
 }
 
+@inline
+priv fn push_scalar(mut out: std.bytes.Bytes, look: Look) {
+    match look {
+        .Whole { number } => out.push_i64(number)
+        .Real { number } => push_float(mut out, number)
+        .Truth { yes } => out.push_str(if yes { "true" } else { "false" })
+        .Moment { moment } => out.push_str("${moment}")
+        .Text { bytes } => push_text(mut out, bytes)
+        .List | .Keys => ()
+    }
+}
+
 @derive(Copy)
 priv enum FlatBranch {
     Value { value: view Value, tall: bool }
@@ -197,6 +212,8 @@ priv enum FlatBranch {
     Keys { table: view Table, next: u64 }
 }
 
+@inline
+@overflow(wrap)
 priv fn push_flat_entry_head(mut out: std.bytes.Bytes, key: [u8], at: u64, stop: u64) -> bool {
     if at > 0 { out.push_str(", ") }
     if key.len() > stop.saturating_sub(out.len()) { return false }
@@ -205,6 +222,8 @@ priv fn push_flat_entry_head(mut out: std.bytes.Bytes, key: [u8], at: u64, stop:
     out.len() <= stop
 }
 
+@inline
+@overflow(wrap)
 priv fn open_flat_list(mut out: std.bytes.Bytes, len: u64, stop: u64) -> bool {
     // An element and its comma take three bytes or more.
     if len > stop.saturating_sub(out.len()) / 3 + 1 { return false }
@@ -212,16 +231,33 @@ priv fn open_flat_list(mut out: std.bytes.Bytes, len: u64, stop: u64) -> bool {
     out.len() <= stop
 }
 
+@inline
 priv fn open_flat_keys(mut out: std.bytes.Bytes, len: u64, stop: u64) -> bool {
     out.push_str(if len == 0 { "{" } else { "{ " })
     out.len() <= stop
 }
 
+@inline
 priv fn close_flat_keys(mut out: std.bytes.Bytes, empty: bool, stop: u64) -> bool {
     out.push_str(if empty { "}" } else { " }" })
     out.len() <= stop
 }
 
+/// Fast path for a flat array of scalars. Returns -1 when done, -2 when `stop` was exceeded,
+/// or the index of the first nested container to resume on the stack.
+@overflow(wrap)
+priv fn try_flat_branch_array(mut out: std.bytes.Bytes, items: [Value], stop: u64, tall: bool) -> i64 {
+    if !open_flat_list(mut out, items.len(), stop) { return -2 }
+    for i in 0..items.len() {
+        if i > 0 { out.push_str(", ") }
+        if items[i] is .Array { .. } | .Table { .. } { return i.to_i64() }
+        if !push_flat_scalar(mut out, Branch.One { value: items[i] }.look(), stop, tall) { return -2 }
+    }
+    out.push_byte(']')
+    if out.len() <= stop { -1 } else { -2 }
+}
+
+@overflow(wrap)
 priv fn push_flat_branch(mut out: std.bytes.Bytes, root: Branch, stop: u64, tall: bool) -> bool {
     let stack: Vec<FlatBranch> = []
     match root {
@@ -229,7 +265,22 @@ priv fn push_flat_branch(mut out: std.bytes.Bytes, root: Branch, stop: u64, tall
             if !open_flat_keys(mut out, table.entries.len(), stop) { return false }
             stack.push(.Keys { table: table, next: 0 })
         }
-        .One { value } => stack.push(.Value { value: value, tall: tall })
+        .One { value } => match value {
+            .Array { items } => {
+                let res = try_flat_branch_array(mut out, items, stop, tall)
+                if res < 0 { return res == -1 }
+                let idx = res.to_u64()
+                stack.push(.List { value: value, next: idx + 1, tall: tall })
+                stack.push(.Value { value: items[idx], tall: tall })
+            }
+            .Table { table } => {
+                if !open_flat_keys(mut out, table.entries.len(), stop) { return false }
+                stack.push(.Keys { table: table, next: 0 })
+            }
+            .Str { .. } | .Int { .. } | .Float { .. } | .Bool { .. } | .DateTime { .. } => {
+                return push_flat_scalar(mut out, Branch.One { value: value }.look(), stop, tall)
+            }
+        }
     }
     while stack.try_pop() is .Some(frame) {
         match frame {
@@ -280,6 +331,7 @@ priv struct FlatNode {
     priv tall: bool
 }
 
+@overflow(wrap)
 priv fn open_flat_node(mut out: std.bytes.Bytes, node: Node, stop: u64, tall: bool, mut stack: Vec<FlatNode>) -> bool {
     match node.look() {
         .List => {
@@ -299,9 +351,32 @@ priv fn open_flat_node(mut out: std.bytes.Bytes, node: Node, stop: u64, tall: bo
     }
 }
 
+@overflow(wrap)
 priv fn push_flat_node(mut out: std.bytes.Bytes, root: Node, stop: u64, tall: bool) -> bool {
     let stack: Vec<FlatNode> = []
-    if !open_flat_node(mut out, root, stop, tall, mut stack) { return false }
+    let rec = root.store.nodes[root.id.to_u64()]
+    if rec.kind == .Array {
+        let sz = count_of(rec).to_u64()
+        if !open_flat_list(mut out, sz, stop) { return false }
+        for i in 0..sz {
+            if i > 0 { out.push_str(", ") }
+            let cid = child_at(root.store, rec, i)
+            let child = Node { store: root.store, src: root.src, id: cid }
+            let look = child.look()
+            if look is .List | .Keys {
+                stack.push(FlatNode { id: root.id, is_table: false, next: i + 1, end: sz, tall: tall })
+                if !open_flat_node(mut out, child, stop, tall, mut stack) { return false }
+                break
+            }
+            if !push_flat_scalar(mut out, look, stop, tall) { return false }
+        }
+        if stack.is_empty() {
+            out.push_byte(']')
+            return out.len() <= stop
+        }
+    } else if !open_flat_node(mut out, root, stop, tall, mut stack) {
+        return false
+    }
     while stack.try_pop() is .Some(frame) {
         if frame.next == frame.end {
             out.push_str(if !frame.is_table { "]" } else if frame.end == 0 { "}" } else { " }" })
@@ -354,19 +429,19 @@ priv struct Writer {
 priv fn write_tree<T: Tree + Copy>(mut out: std.bytes.Bytes, t: T, options: EmitOptions) {
     let start = out.len()
     let w = Writer { out: std.mem.take(mut out), options: options, start: start, name: std.bytes.Bytes.new(), headed: 0 }
-    match t.look() {
+    let look = t.look()
+    match look {
         .Keys => w.body(t, w.lines_of(t))
         .List => w.list(t, start, 0)
         .Text { bytes } => w.text(bytes)
-        .Whole { .. } | .Real { .. } | .Truth { .. } | .Moment { .. } => {
-            let _ = push_flat(mut w.out, t, std.u64.MAX, false)
-        }
+        .Whole { .. } | .Real { .. } | .Truth { .. } | .Moment { .. } => push_scalar(mut w.out, look)
     }
     out = move w.out
 }
 
 /// The keys of a table, whose header is there already: `lines` of them on lines of their own, all others
 /// with headers.
+@overflow(wrap)
 priv fn Writer.body<T: Tree + Copy>(mut w: Writer, t: T, lines: u64) {
     w.headed = w.name.len()
     for i in 0..lines { w.line(t.child(i), t.name_at(i)) }
@@ -374,6 +449,7 @@ priv fn Writer.body<T: Tree + Copy>(mut w: Writer, t: T, lines: u64) {
 }
 
 /// How many keys of this table cannot have a header: all up to the last one that is no table.
+@overflow(wrap)
 priv fn Writer.lines_of<T: Tree>(w: Writer, t: T) -> u64 {
     let count = t.size()
     while count > 0 && w.takes_header(t.child(count - 1), t.name_at(count - 1)) { count -= 1 }
@@ -381,6 +457,7 @@ priv fn Writer.lines_of<T: Tree>(w: Writer, t: T) -> u64 {
 }
 
 /// Whether this is a table or an array that holds only tables.
+@overflow(wrap)
 priv fn Writer.takes_header<T: Tree>(w: Writer, t: T, key: [u8]) -> bool {
     if w.name.len() + key.len() > LONGEST_NAME { return false }
     match t.look() {
@@ -397,6 +474,7 @@ priv fn Writer.takes_header<T: Tree>(w: Writer, t: T, key: [u8]) -> bool {
 }
 
 /// A table, or an array of tables, with headers.
+@overflow(wrap)
 priv fn Writer.section<T: Tree + Copy>(mut w: Writer, t: T, key: [u8]) {
     let before = w.name.len()
     w.enter(key)
@@ -426,6 +504,7 @@ priv fn Writer.header(mut w: Writer, open: str, close: str) {
 }
 
 /// One key and its value on a line, or a table with one line for each of its keys.
+@overflow(wrap)
 priv fn Writer.line<T: Tree + Copy>(mut w: Writer, t: T, key: [u8]) {
     let start = w.out.len()
     if w.name.len() > w.headed {
@@ -435,7 +514,8 @@ priv fn Writer.line<T: Tree + Copy>(mut w: Writer, t: T, key: [u8]) {
     }
     push_name(mut w.out, key)
     w.out.push_str(" = ")
-    match t.look() {
+    let look = t.look()
+    match look {
         .Text { bytes } => w.text(bytes)
         .List => w.list(t, start, 0)
         .Keys => {
@@ -453,15 +533,14 @@ priv fn Writer.line<T: Tree + Copy>(mut w: Writer, t: T, key: [u8]) {
                 let _ = push_flat(mut w.out, t, std.u64.MAX, false)
             }
         }
-        .Whole { .. } | .Real { .. } | .Truth { .. } | .Moment { .. } => {
-            let _ = push_flat(mut w.out, t, std.u64.MAX, false)
-        }
+        .Whole { .. } | .Real { .. } | .Truth { .. } | .Moment { .. } => push_scalar(mut w.out, look)
     }
     w.out.push_byte('\n')
 }
 
 /// An array: on the line that began at `line` when it fits, otherwise with one line for each element.
 /// `level` counts the arrays around it, each of which puts a comma after it.
+@overflow(wrap)
 priv fn Writer.list<T: Tree + Copy>(mut w: Writer, t: T, line: u64, level: u64) {
     let value = w.out.len()
     let whole = t.size() == 0 || level == MOST_INDENTS
@@ -474,12 +553,12 @@ priv fn Writer.list<T: Tree + Copy>(mut w: Writer, t: T, line: u64, level: u64) 
         let start = w.out.len()
         w.blanks(level + 1)
         let child = t.child(i)
-        match child.look() {
+        let look = child.look()
+        match look {
             .Text { bytes } => w.text(bytes)
             .List => w.list(child, start, level + 1)
-            .Keys | .Whole { .. } | .Real { .. } | .Truth { .. } | .Moment { .. } => {
-                let _ = push_flat(mut w.out, child, std.u64.MAX, false)
-            }
+            .Keys => { let _ = push_flat(mut w.out, child, std.u64.MAX, false) }
+            .Whole { .. } | .Real { .. } | .Truth { .. } | .Moment { .. } => push_scalar(mut w.out, look)
         }
         w.out.push_str(",\n")
     }
@@ -487,12 +566,14 @@ priv fn Writer.list<T: Tree + Copy>(mut w: Writer, t: T, line: u64, level: u64) 
     w.out.push_byte(']')
 }
 
+@overflow(wrap)
 priv fn Writer.blanks(mut w: Writer, level: u64) {
     let end = w.out.len() + level * std.num.min(w.options.indent, 100)
     w.out.resize(end, ' ')
 }
 
 /// A string on a line of its own.
+@inline
 priv fn Writer.text(mut w: Writer, bytes: [u8]) {
     if w.options.multiline_strings && has_break(bytes, 0, bytes.len()) {
         push_tall_text(mut w.out, bytes)
@@ -502,17 +583,21 @@ priv fn Writer.text(mut w: Writer, bytes: [u8]) {
 }
 
 /// A key as in a name with dots.
+@inline
 priv fn push_name(mut out: std.bytes.Bytes, key: [u8]) {
     if is_bare(key) { out.push_bytes(key) } else { push_text(mut out, key) }
 }
 
 /// A string in double quotes. Every escape of JSON means the same in TOML, but TOML also wants one for
 /// the character 0x7F.
+@inline
 priv fn push_text(mut out: std.bytes.Bytes, bytes: [u8]) {
     std.json.push_str_bytes_with(mut out, bytes, std.json.PutStrOptions { escape_del: true })
 }
 
 /// A string in three double quotes, with its line breaks and tabs as they are.
+@cold
+@overflow(wrap)
 priv fn push_tall_text(mut out: std.bytes.Bytes, bytes: [u8]) {
     // A line break right after the quotes does not belong to the string.
     out.push_str("\"\"\"\n")
@@ -533,12 +618,18 @@ priv fn push_tall_text(mut out: std.bytes.Bytes, bytes: [u8]) {
     out.push_str("\"\"\"")
 }
 
+@cold
+priv fn push_non_finite(mut out: std.bytes.Bytes, number: f64) {
+    let negative = std.f64.to_bits(number) >> 63 == 1
+    if negative { out.push_byte('-') }
+    out.push_str(if number.is_nan() { "nan" } else { "inf" })
+}
+
 /// The shortest text that reads back as the same float.
+@overflow(wrap)
 priv fn push_float(mut out: std.bytes.Bytes, number: f64) {
     if !number.is_finite() {
-        let negative = std.f64.to_bits(number) >> 63 == 1
-        if negative { out.push_byte('-') }
-        out.push_str(if number.is_nan() { "nan" } else { "inf" })
+        push_non_finite(mut out, number)
         return ()
     }
     let room: [u8; 32] = [0; 32]
