@@ -154,7 +154,7 @@ pub fn ErrorKind.explain(kind: ErrorKind) -> str {
     }
 }
 
-pub fn Expected.name(what: Expected) -> str {
+priv fn Expected.name(what: Expected) -> str {
     match what {
         .Key => "a key"
         .Equals => "`=` after the key"

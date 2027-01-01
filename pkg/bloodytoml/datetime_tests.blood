@@ -193,3 +193,9 @@ test "DateTime programmatic constructors and form predicates" {
     assert DateTime.from_offset(date, time, 1440).is_none()
     assert DateTime.from_offset(date, time, -1440).is_none()
 }
+
+priv fn validate_datetime_bytes(b: [u8], start: u64, end: u64, spec: Spec) -> bool {
+    if start >= end || end > b.len() { return false }
+    let .Some(stop) = scan_datetime_end(b[start..end], 0, spec) else { return false }
+    stop == end - start
+}

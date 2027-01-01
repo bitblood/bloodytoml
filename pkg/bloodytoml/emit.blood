@@ -379,24 +379,31 @@ priv fn push_flat_node(mut out: std.bytes.Bytes, root: Node, stop: u64, tall: bo
     }
     while stack.try_pop() is .Some(frame) {
         if frame.next == frame.end {
-            out.push_str(if !frame.is_table { "]" } else if frame.end == 0 { "}" } else { " }" })
-            if out.len() > stop { return false }
+            if !close_flat_frame(mut out, frame, stop) { return false }
             continue
         }
         if frame.next > 0 { out.push_str(", ") }
         let cid = child_at(root.store, root.store.nodes[frame.id.to_u64()], frame.next)
-        if frame.is_table {
-            let key = key_of(root.store, root.src, cid)
-            if key.len() > stop.saturating_sub(out.len()) { return false }
-            push_name(mut out, key)
-            out.push_str(" = ")
-            if out.len() > stop { return false }
-        }
+        if frame.is_table && !push_flat_key(mut out, key_of(root.store, root.src, cid), stop) { return false }
         stack.push(FlatNode { next: frame.next + 1, ..frame })
         let child = Node { store: root.store, src: root.src, id: cid }
         let child_tall = if frame.is_table { false } else { frame.tall }
         if !open_flat_node(mut out, child, stop, child_tall, mut stack) { return false }
     }
+    out.len() <= stop
+}
+
+@inline(always)
+priv fn close_flat_frame(mut out: std.bytes.Bytes, frame: FlatNode, stop: u64) -> bool {
+    out.push_str(if !frame.is_table { "]" } else if frame.end == 0 { "}" } else { " }" })
+    out.len() <= stop
+}
+
+@inline(always)
+priv fn push_flat_key(mut out: std.bytes.Bytes, key: [u8], stop: u64) -> bool {
+    if key.len() > stop.saturating_sub(out.len()) { return false }
+    push_name(mut out, key)
+    out.push_str(" = ")
     out.len() <= stop
 }
 

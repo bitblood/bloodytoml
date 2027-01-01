@@ -6,16 +6,6 @@
 /// through the same bytes again, and most of its loops are gone.
 namespace bloodytoml
 
-/// One bit for every byte of a text, the lowest bit of a word first.
-priv struct Marks {
-    /// Set where a byte cannot be part of a bare key.
-    priv key_ends: Vec<u64>
-    /// Set at quotes, backslashes and all control characters but the tab.
-    priv text_stops: Vec<u64>
-    priv origin: u64 = 0
-    priv marked: u64 = 0
-}
-
 priv const MARK_WINDOW: u64 = 4_096
 
 /// Stack-allocated marks for one [[MARK_WINDOW]]-byte window (64 words + 2 sentinel words).
@@ -36,16 +26,6 @@ priv struct Source {
     priv marked: u64
 }
 
-priv fn source_of(marks: Marks, bytes: [u8]) -> Source from { marks, bytes } {
-    Source {
-        bytes: bytes,
-        key_ends: marks.key_ends.view_of(),
-        text_stops: marks.text_stops.view_of(),
-        origin: marks.origin,
-        marked: marks.marked,
-    }
-}
-
 @inline(always)
 priv fn window_source_of(marks: WindowMarks, bytes: [u8]) -> Source from { marks, bytes } {
     Source {
@@ -55,40 +35,6 @@ priv fn window_source_of(marks: WindowMarks, bytes: [u8]) -> Source from { marks
         origin: marks.origin,
         marked: marks.marked,
     }
-}
-
-/// Marks a whole text. Every bit behind its end is set, so a search always ends there.
-@overflow(wrap)
-priv fn mark_text(mut marks: Marks, b: [u8]) {
-    let last = b.len() / 64 * 64
-    let need = last / 64 + 2
-    marks.key_ends.clear()
-    marks.key_ends.reserve(need)
-    marks.text_stops.clear()
-    marks.text_stops.reserve(need)
-    let bare_lo = std.simd.u8x64.load(BARE.lower, 0)
-    let bare_hi = std.simd.u8x64.load(BARE.upper, 0)
-    let stop_lo = std.simd.u8x64.load(STOPS.lower, 0)
-    let stop_hi = std.simd.u8x64.load(STOPS.upper, 0)
-    let at: u64 = 0
-    while at < last {
-        let block = std.simd.u8x64.load(b, at)
-        let lower = block & 15
-        let upper = block >> 4
-        marks.key_ends.push((!((std.simd.u8x64.swizzle(bare_lo, lower) & std.simd.u8x64.swizzle(bare_hi, upper)) != 0)).bitmask())
-        marks.text_stops.push(((std.simd.u8x64.swizzle(stop_lo, lower) & std.simd.u8x64.swizzle(stop_hi, upper)) != 0).bitmask())
-        at += 64
-    }
-    // Zeros fill up the last block, and they are marked in both lists.
-    let tail = std.simd.u8x64.load_tail(b, last, 0)
-    let lower = tail & 15
-    let upper = tail >> 4
-    marks.key_ends.push((!((std.simd.u8x64.swizzle(bare_lo, lower) & std.simd.u8x64.swizzle(bare_hi, upper)) != 0)).bitmask())
-    marks.text_stops.push(((std.simd.u8x64.swizzle(stop_lo, lower) & std.simd.u8x64.swizzle(stop_hi, upper)) != 0).bitmask())
-    marks.key_ends.push(std.u64.MAX)
-    marks.text_stops.push(std.u64.MAX)
-    marks.origin = 0
-    marks.marked = b.len()
 }
 
 /// Marks `b` from `from` (aligned down to 64) for up to `limit` bytes (capped at [[MARK_WINDOW]]).

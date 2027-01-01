@@ -288,19 +288,14 @@ priv fn push_flat_json_node(mut out: std.bytes.Bytes, root: JsonNode, stop: u64,
     }
     while stack.try_pop() is .Some(frame) {
         if frame.next == frame.end {
-            out.push_str(if !frame.is_table { "]" } else if frame.end == 0 { "}" } else { " }" })
-            if out.len() > stop { return false }
+            if !close_flat_frame(mut out, frame, stop) { return false }
             continue
         }
         if frame.next > 0 { out.push_str(", ") }
         let frec = root.store.nodes[frame.id.to_u64()]
         let cid = root.store.children[first_of(frec.bits).to_u64() + frame.next]
-        if frame.is_table {
-            let key = json_key_bytes(root.store, root.src, root.store.nodes[cid.to_u64()])
-            if key.len() > stop.saturating_sub(out.len()) { return false }
-            push_name(mut out, key)
-            out.push_str(" = ")
-            if out.len() > stop { return false }
+        if frame.is_table && !push_flat_key(mut out, json_key_bytes(root.store, root.src, root.store.nodes[cid.to_u64()]), stop) {
+            return false
         }
         stack.push(FlatNode { next: frame.next + 1, ..frame })
         let child = JsonNode { store: root.store, src: root.src, id: cid }

@@ -102,13 +102,6 @@ priv fn push_clock(mut out: str, d: DateTime) {
 
 priv fn two_digits(value: u64) -> str { if value < 10 { "0${value}" } else { "${value}" } }
 
-/// Validates `b[start..end]` as a complete TOML date/time without constructing `std.time` values.
-priv fn validate_datetime_bytes(b: [u8], start: u64, end: u64, spec: Spec) -> bool {
-    if start >= end || end > b.len() { return false }
-    let .Some(stop) = scan_datetime_end(b[start..end], 0, spec) else { return false }
-    stop == end - start
-}
-
 /// Validates a date or time starting at `at` and answers where it ends, without building `std.time` structs.
 @overflow(wrap)
 priv fn scan_datetime_end(b: [u8], at: u64, spec: Spec) -> Option<u64> {

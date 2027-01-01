@@ -335,7 +335,7 @@ pub fn Node.place(n: Node) -> Place { place_at(n.src, n.rec().start.to_u64()) }
 /// Counts lines up to `offset`, so it takes longer the later that is.
 @cold
 @overflow(wrap)
-pub fn place_at(text: [u8], offset: u64) -> Place {
+priv fn place_at(text: [u8], offset: u64) -> Place {
     let line: u64 = 1
     let start: u64 = 0
     let stop = std.num.min(offset, text.len())
