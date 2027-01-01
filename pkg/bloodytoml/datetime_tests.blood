@@ -130,3 +130,40 @@ test "a date ends where no time follows" {
         assert (try parse(text)).is_err()
     }
 }
+
+test "validate_datetime_bytes agrees with DateTime.parse across valid, leap, v1.0 and invalid cases" {
+    let cases = [
+        // Valid TOML 1.0 & 1.1
+        "1979-05-27T07:32:00Z", "1979-05-27t07:32:00z", "1979-05-27 07:32:00Z",
+        "1979-05-27T00:32:00.999999-07:00", "1979-05-27T00:32:00+00:00",
+        "1979-05-27T07:32:00", "1979-05-27", "07:32:00", "07:32:00.5", "00:00:00.000000001",
+        "0000-01-01", "2024-02-29", "2000-02-29", "9999-12-31T23:59:59.999999999Z",
+        // Leap seconds (valid & invalid)
+        "1990-12-31T23:59:60Z", "1991-01-01T00:59:60.25+01:00", "1990-12-31T15:59:60-08:00",
+        "2024-02-29T23:59:60Z", "2023-02-28T23:59:60Z", "23:59:60.25",
+        "2024-01-01T23:58:60", "2024-01-01T00:00:60", "2023-12-31T00:00:60",
+        "1970-01-01T00:00:60Z", "1990-12-31T23:59:60.25+01:00", "2024-01-01T23:58:60Z",
+        "2024-02-28T23:59:60Z", "2024-01-01T23:59:60", "2024-01-02T00:00:60",
+        // TOML 1.1 only (HH:MM without seconds)
+        "1979-05-27T07:32Z", "1979-05-27T00:32+05:30", "1979-05-27 07:32", "07:32",
+        // Invalid dates & times
+        "", "1979", "1979-05", "2023-02-29", "1900-02-29", "2024-04-31", "2024-00-10", "2024-13-10",
+        "1979-05-27T", "1979-05-27 ", "1979-05-27T07:32:00.", "1979-05-27T07:32:00+24:00",
+        "1979-05-27T07:32:00+07:60", "1979-05-27T07:32:00Z ", "24:00:00", "00:60:00", "00:00:61",
+        "1979-05-27T07:32.5", "1979-05-27Z", "07:32Z",
+    ]
+    for text in cases {
+        let want_v11 = DateTime.parse(text).is_some()
+        assert validate_datetime_bytes(text, 0, text.len(), .V1_1) == want_v11
+        let wrapped = "xx${text}yy"
+        assert validate_datetime_bytes(wrapped, 2, 2 + text.len(), .V1_1) == want_v11
+        let want_v10 = if take_datetime(text, 0, .V1_0) is .Some((_, end)) { end == text.len() } else { false }
+        assert validate_datetime_bytes(text, 0, text.len(), .V1_0) == want_v10
+        assert validate_datetime_bytes(wrapped, 2, 2 + text.len(), .V1_0) == want_v10
+    }
+    // Specifically verify TOML 1.0 rejects HH:MM while TOML 1.1 accepts it.
+    for hhmm in ["07:32", "1979-05-27T07:32Z", "1979-05-27 07:32", "1979-05-27T00:32+05:30"] {
+        assert !validate_datetime_bytes(hhmm, 0, hhmm.len(), .V1_0)
+        assert validate_datetime_bytes(hhmm, 0, hhmm.len(), .V1_1)
+    }
+}
