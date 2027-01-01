@@ -60,6 +60,7 @@ priv fn same_scalar(a: Value, b: Value) -> bool {
     }
 }
 
+@overflow(wrap)
 priv fn same_value(a: Value, b: Value) -> bool {
     if !(a is .Array { .. } | .Table { .. }) { return same_scalar(a, b) }
     let stack: Vec<ValuePair> = [ValuePair { a: a, b: b }]
@@ -86,6 +87,7 @@ priv fn same_value(a: Value, b: Value) -> bool {
     true
 }
 
+@overflow(wrap)
 priv fn same_table(a: Table, b: Table) -> bool {
     if a.entries.len() != b.entries.len() { return false }
     for i in 0..a.entries.len() {
@@ -143,6 +145,16 @@ pub fn Value.as_f64(v: Value) -> Option<f64> {
 /// A date, a time or both. Nothing for other kinds.
 pub fn Value.as_datetime(v: Value) -> Option<DateTime> { if v is .DateTime { value } { .Some(value) } else { .None } }
 
+/// Borrows the underlying [[Table]] when this value is a table.
+pub fn Value.as_table(v: Value) -> Option<view Table> from { v } {
+    if v is .Table { table } { .Some(table) } else { .None }
+}
+
+/// Borrows the elements slice when this value is an array.
+pub fn Value.as_array(v: Value) -> Option<[Value]> from { v } {
+    if v is .Array { items } { .Some(items.view_of()) } else { .None }
+}
+
 /// Elements of an array or keys of a table. 0 for everything else.
 pub fn Value.len(v: Value) -> u64 {
     match v {
@@ -152,8 +164,11 @@ pub fn Value.len(v: Value) -> u64 {
     }
 }
 
+/// Whether this array or table has no entries (also true for scalars).
+pub fn Value.is_empty(v: Value) -> bool { v.len() == 0 }
+
 /// The element of an array, or the value of a table's key, by its place.
-pub fn Value.at(v: Value, index: u64) -> Option<view Value> from { v } {
+pub fn Value.at(v: Value, index: u64 = 0) -> Option<view Value> from { v } {
     match v {
         .Array { items } => items.get_view(index)
         .Table { table } => if index < table.entries.len() { .Some(table.entries[index].value) } else { .None }
@@ -191,6 +206,7 @@ pub fn Table.find(t: Table, name: str) -> Option<view Value> from { t } fails { 
     .Some(at)
 }
 
+@overflow(wrap)
 priv fn value_step(v: Value, step: Step) -> Option<view Value> from { v } {
     match step {
         .Key { name } => v.get(name)
@@ -203,18 +219,20 @@ priv fn value_step(v: Value, step: Step) -> Option<view Value> from { v } {
     }
 }
 
+@cold
 priv fn name_error(name: str, at: u64) -> Error {
     let place = place_at(name, at)
     Error { kind: .BadName, key: text_of(name), line: place.line, column: place.column, offset: at }
 }
 
 /// Changes the table under this value in place. Answers whether there is one.
-pub fn Value.modify_table(mut v: Value, change: (mut Table) -> ()) -> bool {
+pub fn Value.modify_table(mut v: Value, change: (mut Table) -> () fails E) -> bool fails E {
     if !(v is .Table { .. }) { return false }
     match move std.mem.replace(mut v, .Bool(false)) {
         .Table { table } => {
             let own = move table
-            change(mut own)
+            errdefer { v = .Table(move own) }
+            change(mut own)?
             v = .Table(move own)
         }
         other => v = move other
@@ -223,12 +241,13 @@ pub fn Value.modify_table(mut v: Value, change: (mut Table) -> ()) -> bool {
 }
 
 /// Changes the elements of the array under this value in place. Answers whether there is one.
-pub fn Value.modify_array(mut v: Value, change: (mut Vec<Value>) -> ()) -> bool {
+pub fn Value.modify_array(mut v: Value, change: (mut Vec<Value>) -> () fails E) -> bool fails E {
     if !(v is .Array { .. }) { return false }
     match move std.mem.replace(mut v, .Bool(false)) {
         .Array { items } => {
             let own = move items
-            change(mut own)
+            errdefer { v = .Array(move own) }
+            change(mut own)?
             v = .Array(move own)
         }
         other => v = move other
@@ -432,55 +451,78 @@ pub fn Doc.to_table(doc: Doc) -> Table {
 
 /// An array or table that is being filled, and which child comes next.
 priv struct Filling {
-    priv id: u64
+    priv id: u32
+    priv is_table: bool
     priv next: u64
+    priv end: u64
     /// Of a table. The value that comes next is put into the last one.
     priv entries: Vec<Entry>
     /// Of an array.
     priv items: Vec<Value>
 }
 
-priv fn Filling.new(n: Node) -> Filling {
-    let filling = Filling { id: n.id(), next: 0, entries: [], items: [] }
-    if n.is_table() { filling.entries = Vec.with_capacity(n.len()) } else { filling.items = Vec.with_capacity(n.len()) }
+priv fn Filling.new(id: u32, is_table: bool, len: u64) -> Filling {
+    let filling = Filling { id: id, is_table: is_table, next: 0, end: len, entries: [], items: [] }
+    if is_table { filling.entries = Vec.with_capacity(len) } else { filling.items = Vec.with_capacity(len) }
     filling
 }
 
 /// This node and all below it as a value of its own. Work grows with their number.
+@overflow(wrap)
 pub fn Node.to_value(n: Node) -> Value {
-    if !(n.is_array() || n.is_table()) { return plain_value(n) }
+    let root_rec = n.store.nodes[n.id.to_u64()]
+    if root_rec.kind != .Array && root_rec.kind != .Table { return plain_value(n) }
     // Open arrays and tables from the outside in, so that a deep document needs no deep calls.
-    let open: Vec<Filling> = [Filling.new(n)]
+    let open: Vec<Filling> = Vec.with_capacity(8)
+    open.push(Filling.new(n.id, root_rec.kind == .Table, count_of(root_rec).to_u64()))
     loop {
         let top = open.len() - 1
-        let at = n.node(open[top].id) ?? n
-        if at.at(open[top].next) is .Some(child) {
+        if open[top].next < open[top].end {
+            let pid = open[top].id
+            let parent_is_table = open[top].is_table
+            let cid = child_at(n.store, n.store.nodes[pid.to_u64()], open[top].next)
             open[top].next += 1
-            let deeper = child.is_array() || child.is_table()
+            let crec = n.store.nodes[cid.to_u64()]
+            let child = Node { store: n.store, src: n.src, id: cid }
+            let deeper = crec.kind == .Array || crec.kind == .Table
             let value = if deeper { Value.Bool(false) } else { plain_value(child) }
-            if child.key_bytes() is .Some(key) {
-                open[top].entries.push(Entry { key: text_of(key), value: move value })
+            if parent_is_table {
+                open[top].entries.push(Entry { key: text_of(name_bytes(n.store, n.src, name_of(crec))), value: move value })
             } else if !deeper {
                 open[top].items.push(move value)
             }
-            if deeper { open.push(Filling.new(child)) }
+            if deeper { open.push(Filling.new(cid, crec.kind == .Table, count_of(crec).to_u64())) }
             continue
         }
         let .Some(full) = open.try_pop() else { return .Bool(false) }
-        let whole = if at.is_table() { Value.Table(table_of(move full.entries)) } else { Value.Array(move full.items) }
+        let whole = if full.is_table { Value.Table(table_of(move full.entries)) } else { Value.Array(move full.items) }
         if top == 0 { return whole }
-        let last = open[top - 1].entries.len()
-        if last > 0 { open[top - 1].entries[last - 1].value = move whole } else { open[top - 1].items.push(move whole) }
+        if open[top - 1].is_table {
+            let last = open[top - 1].entries.len() - 1
+            open[top - 1].entries[last].value = move whole
+        } else {
+            open[top - 1].items.push(move whole)
+        }
     }
 }
 
 /// Everything but an array or a table.
+@overflow(wrap)
 priv fn plain_value(n: Node) -> Value {
-    if n.as_str() is .Some(text) { return .Str(text) }
-    if n.as_i64() is .Some(number) { return .Int(number) }
-    if n.as_f64() is .Some(number) { return .Float(number) }
-    if n.as_datetime() is .Some(moment) { return .DateTime(moment) }
-    .Bool(n.as_bool() ?? false)
+    let rec = n.store.nodes[n.id.to_u64()]
+    match rec.kind {
+        .Str => {
+            let from = first_of(rec.bits).to_u64()
+            let to = from + second_of(rec.bits).to_u64()
+            let bytes = if has(rec, TEXT_STORED) { n.store.text.view_of()[from..to] } else { n.src[from..to] }
+            .Str(text_of(bytes))
+        }
+        .Int => .Int(rec.bits.cast_signed())
+        .Float => .Float(std.f64.from_bits(rec.bits))
+        .Bool => .Bool(rec.bits == 1)
+        .DateTime => if n.as_datetime() is .Some(moment) { .DateTime(moment) } else { .Bool(false) }
+        .Array | .Table => .Bool(false)
+    }
 }
 
 /// A table of keys that are all different.
@@ -515,6 +557,7 @@ priv fn place_of_key(t: Table, key: str) -> Option<u64> {
 }
 
 /// `hash` only counts when there is an index.
+@overflow(wrap)
 priv fn place_of_hashed(t: Table, key: str, hash: u32) -> Option<u64> {
     if t.index is .Some(index) { return find_in_index(index.view(), t.entries, key, hash) }
     for i in 0..t.entries.len() { if t.entries[i].key == key { return .Some(i) } }
@@ -522,6 +565,7 @@ priv fn place_of_hashed(t: Table, key: str, hash: u32) -> Option<u64> {
 }
 
 /// Makes the index anew, or none for a few keys.
+@overflow(wrap)
 priv fn index_keys(mut t: Table) {
     if t.entries.len() <= FEW_KEYS {
         t.index = .None
@@ -536,6 +580,7 @@ priv fn index_keys(mut t: Table) {
 
 priv fn empty_index() -> KeyIndex { KeyIndex { hashes: [], seats: [], rest: std.BTreeMap.new() } }
 
+@overflow(wrap)
 priv fn find_in_index(x: KeyIndex, entries: [Entry], key: str, hash: u32) -> Option<u64> {
     if x.seats.is_empty() { return .None }
     let mask = x.seats.len() - 1
@@ -549,6 +594,7 @@ priv fn find_in_index(x: KeyIndex, entries: [Entry], key: str, hash: u32) -> Opt
 }
 
 /// Adds the last key, which was not there before.
+@overflow(wrap)
 priv fn add_to_index(mut x: KeyIndex, entries: [Entry], hash: u32) {
     x.hashes.push(hash)
     if x.hashes.len() * 2 > x.seats.len() {
@@ -559,6 +605,7 @@ priv fn add_to_index(mut x: KeyIndex, entries: [Entry], hash: u32) {
 }
 
 /// Gives every key a seat, in a list that is large enough.
+@overflow(wrap)
 priv fn KeyIndex.seat_all(mut x: KeyIndex, entries: [Entry]) {
     let size: u64 = 32
     while size < x.hashes.len() * 2 { size = size * 2 }
@@ -567,6 +614,7 @@ priv fn KeyIndex.seat_all(mut x: KeyIndex, entries: [Entry]) {
     for i in 0..entries.len() { x.seat(entries[i].key, i) }
 }
 
+@overflow(wrap)
 priv fn KeyIndex.seat(mut x: KeyIndex, key: str, at: u64) {
     let mask = x.seats.len() - 1
     let first = x.hashes[at].to_u64()

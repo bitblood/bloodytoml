@@ -121,3 +121,10 @@ test "any value survives JSON" (seed: u64) {
     let .Some(node) = doc.root().get("v") else { fail std.NotFound {} }
     let _ = std.json.decode<std.json.Value>(node.to_json())?
 }
+
+test "Doc.to_json_into appends identical JSON" {
+    let doc = parse("a = 1\nb = \"hi\"\n")?
+    let buf = std.bytes.Bytes.new()
+    doc.to_json_into(mut buf)
+    assert buf.into_str_lossy() == doc.to_json()
+}

@@ -13,6 +13,18 @@ priv struct Name {
 /// No key at all. An empty key has quotes.
 priv const NO_NAME: Name = Name { at: 0, len: 0, flags: 0 }
 
+/// Multiline basic stops: `"`, `\`, `0x7F`, and control characters `< 0x20` except `\t` and `\n`.
+priv const ML_BASIC_STOPS: ByteSet = ByteSet {
+    lower: four_times([3, 3, 7, 3, 3, 3, 3, 3, 3, 2, 2, 3, 11, 3, 3, 19]),
+    upper: four_times([1, 2, 4, 0, 0, 8, 0, 16, 0, 0, 0, 0, 0, 0, 0, 0]),
+}
+
+/// Multiline literal stops: `'`, `0x7F`, and control characters `< 0x20` except `\t` and `\n`.
+priv const ML_LITERAL_STOPS: ByteSet = ByteSet {
+    lower: four_times([3, 3, 3, 3, 3, 3, 3, 7, 3, 2, 2, 3, 3, 3, 3, 19]),
+    upper: four_times([1, 2, 4, 0, 0, 0, 0, 16, 0, 0, 0, 0, 0, 0, 0, 0]),
+}
+
 @inline(always)
 priv fn name_of(rec: Rec) -> Name { Name { at: rec.key_at, len: rec.key_len, flags: rec.flags } }
 
@@ -43,6 +55,7 @@ priv fn read_key(mut store: Store, s: Source, at: u64, spec: Spec) -> (Name, u64
     (Name { at: at.to_u32(), len: (end - at).to_u8(), flags: 0 }, end)
 }
 
+@cold
 priv fn read_other_key(mut store: Store, s: Source, at: u64, spec: Spec) -> (Name, u64) fails { Stop } {
     let quote = byte_at(s.bytes, at)
     let quoted = quote == '"' || quote == '\''
@@ -99,6 +112,7 @@ priv fn read_string(mut store: Store, s: Source, at: u64, spec: Spec) -> (Text, 
     if basic { (read_basic(mut store, s, at, spec)?, .Basic) } else { (read_literal(s, at)?, .Literal) }
 }
 
+@overflow(wrap)
 priv fn read_literal(s: Source, open: u64) -> Text fails { Stop } {
     let at = next_text_stop(s, open + 1)
     while byte_at(s.bytes, at) == '"' || byte_at(s.bytes, at) == '\\' { at = next_text_stop(s, at + 1) }
@@ -107,16 +121,23 @@ priv fn read_literal(s: Source, open: u64) -> Text fails { Stop } {
 }
 
 /// Why a string on one line ends at `at` without its quote.
+@cold
 priv fn not_closed(b: [u8], open: u64, at: u64) -> Stop {
     let line_ends = at == b.len() || b[at] == '\n' || is_crlf(b, at)
     if line_ends { Stop { kind: .UnclosedString, at: open } } else { Stop { kind: .ControlCharacter, at: at } }
 }
 
 priv fn read_basic(mut store: Store, s: Source, open: u64, spec: Spec) -> Text fails { Stop } {
+    read_basic_from(mut store, s, open, next_text_stop(s, open + 1), spec)?
+}
+
+/// Reads a basic string starting at `open`, resuming from the already-located first text stop `stop`.
+@overflow(wrap)
+priv fn read_basic_from(mut store: Store, s: Source, open: u64, stop: u64, spec: Spec) -> Text fails { Stop } {
     let stored_at = store.text.len()
     // What was not copied to `store.text` yet starts here.
     let from = open + 1
-    let at = next_text_stop(s, from)
+    let at = stop
     loop {
         let c = byte_at(s.bytes, at)
         if c == '"' { break }
@@ -143,17 +164,63 @@ priv fn finish_text(mut store: Store, s: Source, first: u64, from: u64, to: u64,
     Text { at: stored_at.to_u32(), len: (store.text.len() - stored_at).to_u32(), stored: true, end: end }
 }
 
+/// Scans `b` from `at` for the next byte that needs handling in a multiline string:
+/// `quote`, `\r` (for CRLF or lone-CR error), control chars `< 0x20` (except `\t`/`\n`), `0x7F`,
+/// and `\` when `escape` is true.
+@overflow(wrap)
+priv fn scan_multiline_stop(b: [u8], at: u64, quote: u8, escape: bool) -> u64 {
+    let lo_tbl: simd<u8, 64> = if escape && quote == '"' {
+        std.simd.u8x64.load(ML_BASIC_STOPS.lower, 0)
+    } else if !escape && quote == '\'' {
+        std.simd.u8x64.load(ML_LITERAL_STOPS.lower, 0)
+    } else {
+        return scan_multiline_stop_scalar(b, at, quote, escape)
+    }
+    let hi_tbl: simd<u8, 64> = if escape {
+        std.simd.u8x64.load(ML_BASIC_STOPS.upper, 0)
+    } else {
+        std.simd.u8x64.load(ML_LITERAL_STOPS.upper, 0)
+    }
+    let pos = at
+    while pos + 64 <= b.len() {
+        let block = std.simd.u8x64.load(b, pos)
+        let bits = ((std.simd.u8x64.swizzle(lo_tbl, block & 15) & std.simd.u8x64.swizzle(hi_tbl, block >> 4)) != 0).bitmask()
+        if bits != 0 { return pos + bits.trailing_zeros() }
+        pos += 64
+    }
+    if pos >= b.len() { return b.len() }
+    let block = std.simd.u8x64.load_tail(b, pos, 0)
+    let bits = ((std.simd.u8x64.swizzle(lo_tbl, block & 15) & std.simd.u8x64.swizzle(hi_tbl, block >> 4)) != 0).bitmask()
+    std.num.min(pos + bits.trailing_zeros(), b.len())
+}
+
+@cold
+@overflow(wrap)
+priv fn scan_multiline_stop_scalar(b: [u8], at: u64, quote: u8, escape: bool) -> u64 {
+    let pos = at
+    while pos < b.len() {
+        let c = b[pos]
+        if c == quote || (escape && c == '\\') || (c != '\n' && is_control(c)) {
+            return pos
+        }
+        pos += 1
+    }
+    b.len()
+}
+
 /// Reads `"""..."""` or `'''...'''`.
+@overflow(wrap)
 priv fn read_multiline(mut store: Store, s: Source, open: u64, spec: Spec) -> Text fails { Stop } {
     let b = s.bytes
     let quote = b[open]
+    let escape = quote == '"'
     let stored_at = store.text.len()
     // A line break right behind the opening quotes does not count.
     let first = open + 3 + if byte_at(b, open + 3) == '\n' { 1 } else if is_crlf(b, open + 3) { 2 } else { 0 }
     let from = first
     let at = first
     loop {
-        at = next_text_stop(s, at)
+        at = scan_multiline_stop(b, at, quote, escape)
         if at == b.len() { fail Stop { kind: .UnclosedString, at: open } }
         let c = b[at]
         if c == quote {
@@ -164,12 +231,10 @@ priv fn read_multiline(mut store: Store, s: Source, open: u64, spec: Spec) -> Te
                 break
             }
             at += quotes
-        } else if c == '\\' && quote == '"' {
+        } else if escape && c == '\\' {
             store.text.push_bytes(b[from..at])
             at = if folds(b, at) { skip_fold(b, at)? } else { take_escape(mut store.text, b, at, spec)? }
             from = at
-        } else if c == '\n' || !is_control(c) {
-            at += 1
         } else if is_crlf(b, at) {
             at += 2
         } else {
@@ -180,6 +245,7 @@ priv fn read_multiline(mut store: Store, s: Source, open: u64, spec: Spec) -> Te
 }
 
 /// How many quotes like the one at `at` follow each other, up to five.
+@overflow(wrap)
 priv fn quotes_at(b: [u8], at: u64) -> u64 {
     let count: u64 = 1
     while count < 5 && byte_at(b, at + count) == b[at] { count += 1 }
@@ -193,6 +259,8 @@ priv fn folds(b: [u8], at: u64) -> bool {
 }
 
 /// Skips the backslash at the end of a line and all white space after it.
+@cold
+@overflow(wrap)
 priv fn skip_fold(b: [u8], at: u64) -> u64 fails { Stop } {
     let next = skip_blanks(b, at + 1)
     loop {
@@ -203,52 +271,62 @@ priv fn skip_fold(b: [u8], at: u64) -> u64 fails { Stop } {
 }
 
 /// Decodes the escape at `at` into `out` and answers where it ends.
+@overflow(wrap)
 priv fn take_escape(mut out: Vec<u8>, b: [u8], at: u64, spec: Spec) -> u64 fails { Stop } {
     let c = byte_at(b, at + 1)
-    let digits: u64 = if c == 'x' { 2 } else if c == 'u' { 4 } else if c == 'U' { 8 } else { 0 }
-    if digits == 0 {
-        let plain: u8 = match c {
-            'b' => 8
-            't' => 9
-            'n' => 10
-            'f' => 12
-            'r' => 13
-            'e' => 27
-            '"' => '"'
-            '\\' => '\\'
-            _ => fail Stop { kind: .BadEscape, at: at }
-        }
-        if c == 'e' && spec == .V1_0 { fail Stop { kind: .NeedsNewerSpec, at: at } }
-        out.push(plain)
-        return at + 2
+    if c == 'x' || c == 'u' || c == 'U' { return take_hex_escape(mut out, b, at, c, spec)? }
+    let plain: u8 = match c {
+        'b' => 8
+        't' => 9
+        'n' => 10
+        'f' => 12
+        'r' => 13
+        'e' => 27
+        '"' => '"'
+        '\\' => '\\'
+        _ => fail Stop { kind: .BadEscape, at: at }
     }
-    let code: u64 = 0
-    for i in at + 2..at + 2 + digits {
-        let .Some(digit) = hex_value(byte_at(b, i)) else { fail Stop { kind: .BadEscape, at: at } }
-        code = code * 16 + digit
-    }
-    if code > 0x10FFFF || (code >= 0xD800 && code < 0xE000) { fail Stop { kind: .BadEscape, at: at } }
-    if c == 'x' && spec == .V1_0 { fail Stop { kind: .NeedsNewerSpec, at: at } }
-    push_character(mut out, code)
-    at + 2 + digits
+    if c == 'e' && spec == .V1_0 { fail Stop { kind: .NeedsNewerSpec, at: at } }
+    out.push(plain)
+    at + 2
 }
 
-/// Adds one character as UTF-8.
-priv fn push_character(mut out: Vec<u8>, code: u64) {
-    if code < 0x80 {
-        out.push(code.to_u8())
-        return ()
+@overflow(wrap)
+priv fn take_hex_escape(mut out: Vec<u8>, b: [u8], at: u64, mark: u8, spec: Spec) -> u64 fails { Stop } {
+    if mark == 'x' {
+        if at + 4 > b.len() { fail Stop { kind: .BadEscape, at: at } }
+        let d0 = HEX[b[at + 2].to_u64()]
+        let d1 = HEX[b[at + 3].to_u64()]
+        if (d0 | d1) > 15 { fail Stop { kind: .BadEscape, at: at } }
+        if spec == .V1_0 { fail Stop { kind: .NeedsNewerSpec, at: at } }
+        let _ = out.push_scalar((d0.to_u32() << 4) | d1.to_u32())
+        return at + 4
     }
-    if code < 0x800 {
-        out.push((0xC0 | (code >> 6)).to_u8())
-    } else {
-        if code < 0x10000 {
-            out.push((0xE0 | (code >> 12)).to_u8())
-        } else {
-            out.push((0xF0 | (code >> 18)).to_u8())
-            out.push((0x80 | ((code >> 12) & 0x3F)).to_u8())
-        }
-        out.push((0x80 | ((code >> 6) & 0x3F)).to_u8())
+    if mark == 'u' {
+        if at + 6 > b.len() { fail Stop { kind: .BadEscape, at: at } }
+        let d0 = HEX[b[at + 2].to_u64()]
+        let d1 = HEX[b[at + 3].to_u64()]
+        let d2 = HEX[b[at + 4].to_u64()]
+        let d3 = HEX[b[at + 5].to_u64()]
+        if (d0 | d1 | d2 | d3) > 15 { fail Stop { kind: .BadEscape, at: at } }
+        let code: u32 = (d0.to_u32() << 12) | (d1.to_u32() << 8) | (d2.to_u32() << 4) | d3.to_u32()
+        if code >= 0xD800 && code < 0xE000 { fail Stop { kind: .BadEscape, at: at } }
+        let _ = out.push_scalar(code)
+        return at + 6
     }
-    out.push((0x80 | (code & 0x3F)).to_u8())
+    if at + 10 > b.len() { fail Stop { kind: .BadEscape, at: at } }
+    let d0 = HEX[b[at + 2].to_u64()]
+    let d1 = HEX[b[at + 3].to_u64()]
+    let d2 = HEX[b[at + 4].to_u64()]
+    let d3 = HEX[b[at + 5].to_u64()]
+    let d4 = HEX[b[at + 6].to_u64()]
+    let d5 = HEX[b[at + 7].to_u64()]
+    let d6 = HEX[b[at + 8].to_u64()]
+    let d7 = HEX[b[at + 9].to_u64()]
+    if (d0 | d1 | d2 | d3 | d4 | d5 | d6 | d7) > 15 { fail Stop { kind: .BadEscape, at: at } }
+    let code: u32 = (d0.to_u32() << 28) | (d1.to_u32() << 24) | (d2.to_u32() << 20) | (d3.to_u32() << 16)
+        | (d4.to_u32() << 12) | (d5.to_u32() << 8) | (d6.to_u32() << 4) | d7.to_u32()
+    if code > 0x10FFFF || (code >= 0xD800 && code < 0xE000) { fail Stop { kind: .BadEscape, at: at } }
+    let _ = out.push_scalar(code)
+    at + 10
 }

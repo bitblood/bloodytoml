@@ -6,71 +6,79 @@
 /// through the same bytes again, and most of its loops are gone.
 namespace bloodytoml
 
-/// One bit for every byte of a window of text, the lowest bit of a byte first.
-priv struct Marks {
-    /// Set where a byte cannot be part of a bare key.
-    priv key_ends: Vec<u8>
-    /// Set at quotes, backslashes and all control characters but the tab.
-    priv text_stops: Vec<u8>
+priv const MARK_WINDOW: u64 = 4_096
+
+/// Stack-allocated marks for one [[MARK_WINDOW]]-byte window (64 words + 2 sentinel words).
+priv struct WindowMarks {
+    priv key_ends: [u64; 66]
+    priv text_stops: [u64; 66]
     priv origin: u64 = 0
     priv marked: u64 = 0
 }
-
-priv const MARK_WINDOW: u64 = 4_096
 
 /// A text and its marks for the window `[origin..marked)`.
 @derive(Copy)
 priv struct Source {
     priv bytes: [u8]
-    priv key_ends: [u8]
-    priv text_stops: [u8]
+    priv key_ends: [u64]
+    priv text_stops: [u64]
     priv origin: u64
     priv marked: u64
 }
 
-priv fn source_of(marks: Marks, bytes: [u8]) -> Source from { marks, bytes } {
+@inline(always)
+priv fn window_source_of(marks: WindowMarks, bytes: [u8]) -> Source from { marks, bytes } {
     Source {
         bytes: bytes,
-        key_ends: marks.key_ends.view_of(),
-        text_stops: marks.text_stops.view_of(),
+        key_ends: marks.key_ends,
+        text_stops: marks.text_stops,
         origin: marks.origin,
         marked: marks.marked,
     }
 }
 
-/// Marks a whole text. Every bit behind its end is set, so a search always ends there.
-priv fn mark_text(mut marks: Marks, b: [u8]) {
-    mark_window(mut marks, b, 0, b.len())
-}
-
-/// Marks `b` from `from` (aligned down to 64) for up to `limit` bytes.
-priv fn mark_window(mut marks: Marks, b: [u8], from: u64, limit: u64) {
+/// Marks `b` from `from` (aligned down to 64) for up to `limit` bytes (capped at [[MARK_WINDOW]]).
+/// Returns whether every byte in `[origin..marked)` is ASCII (`< 0x80`).
+@inline(never)
+@overflow(wrap)
+priv fn mark_window(mut marks: WindowMarks, b: [u8], from: u64, limit: u64) -> bool {
+    let cap = std.num.min(limit, MARK_WINDOW)
     let origin = from / 64 * 64
     let avail = if origin < b.len() { b.len() - origin } else { 0 }
-    let span = if limit >= avail { avail } else { limit / 64 * 64 }
+    let span = if cap >= avail { avail } else { cap / 64 * 64 }
     let end = origin + span
     let last = origin + span / 64 * 64
-    let need = (last - origin) / 8 + 16
-    marks.key_ends.clear()
-    marks.key_ends.reserve_u8(need)
-    marks.text_stops.clear()
-    marks.text_stops.reserve_u8(need)
-    let at = origin
-    while at < last {
-        marks.mark_block(std.simd.u8x64.load(b, at))
-        at += 64
+    let blocks = std.num.min((last - origin) >> 6, 64)
+    let bare_lo = std.simd.u8x64.load(BARE.lower, 0)
+    let bare_hi = std.simd.u8x64.load(BARE.upper, 0)
+    let stop_lo = std.simd.u8x64.load(STOPS.lower, 0)
+    let stop_hi = std.simd.u8x64.load(STOPS.upper, 0)
+    let non_ascii = std.simd.u8x64.splat(0)
+    for idx in 0..blocks {
+        let block = std.simd.u8x64.load(b, origin + (idx << 6))
+        non_ascii = non_ascii | block
+        let lower = block & 15
+        let upper = block >> 4
+        marks.key_ends[idx] = (!((std.simd.u8x64.swizzle(bare_lo, lower) & std.simd.u8x64.swizzle(bare_hi, upper)) != 0)).bitmask()
+        marks.text_stops[idx] = ((std.simd.u8x64.swizzle(stop_lo, lower) & std.simd.u8x64.swizzle(stop_hi, upper)) != 0).bitmask()
     }
     if end == b.len() {
         // Zeros fill up the last block, and they are marked in both lists.
-        marks.mark_block(std.simd.u8x64.load_tail(b, last, 0))
+        let tail = std.simd.u8x64.load_tail(b, last, 0)
+        non_ascii = non_ascii | tail
+        let lower = tail & 15
+        let upper = tail >> 4
+        marks.key_ends[blocks] = (!((std.simd.u8x64.swizzle(bare_lo, lower) & std.simd.u8x64.swizzle(bare_hi, upper)) != 0)).bitmask()
+        marks.text_stops[blocks] = ((std.simd.u8x64.swizzle(stop_lo, lower) & std.simd.u8x64.swizzle(stop_hi, upper)) != 0).bitmask()
     } else {
-        marks.key_ends.push_u64_le(std.u64.MAX)
-        marks.text_stops.push_u64_le(std.u64.MAX)
+        marks.key_ends[blocks] = std.u64.MAX
+        marks.text_stops[blocks] = std.u64.MAX
     }
-    marks.key_ends.push_u64_le(std.u64.MAX)
-    marks.text_stops.push_u64_le(std.u64.MAX)
+    marks.key_ends[blocks + 1] = std.u64.MAX
+    marks.text_stops[blocks + 1] = std.u64.MAX
     marks.origin = origin
     marks.marked = end
+    !((non_ascii & 0x80) != 0).any()
 }
 
 /// A set of bytes as two small tables. A byte is in the set when the entry for its lower half and the
@@ -99,31 +107,20 @@ priv const STOPS: ByteSet = ByteSet {
     upper: four_times([1, 2, 4, 0, 0, 8, 0, 16, 0, 0, 0, 0, 0, 0, 0, 0]),
 }
 
-@inline(always)
-priv fn Marks.mark_block(mut m: Marks, block: simd<u8, 64>) {
-    let lower = block & 15
-    let upper = block >> 4
-    m.key_ends.push_u64_le((!is_in(BARE, lower, upper)).bitmask())
-    m.text_stops.push_u64_le(is_in(STOPS, lower, upper).bitmask())
-}
-
-@inline(always)
-priv fn is_in(set: ByteSet, lower: simd<u8, 64>, upper: simd<u8, 64>) -> simd<bool, 64> {
-    (std.simd.u8x64.swizzle(std.simd.u8x64.load(set.lower, 0), lower) & std.simd.u8x64.swizzle(std.simd.u8x64.load(set.upper, 0), upper)) != 0
-}
-
 /// The first marked byte from `at` on, which must not lie behind the end of the text.
 @inline(always)
-priv fn next_mark(marks: [u8], at: u64) -> u64 {
-    // Eight bytes of marks always cover the next 57 bytes of the text or more.
-    let bits = std.bytes.load_u64_le(marks, at / 8) >> (at % 8)
+@overflow(wrap)
+priv fn next_mark(marks: [u64], at: u64) -> u64 {
+    let word = at >> 6
+    let bits = marks[word] >> (at & 63)
     if bits != 0 { return at + bits.trailing_zeros() }
-    let word = at / 8 + 8
-    while std.bytes.load_u64_le(marks, word) == 0 { word += 8 }
-    word * 8 + std.bytes.load_u64_le(marks, word).trailing_zeros()
+    word += 1
+    while marks[word] == 0 { word += 1 }
+    (word << 6) + marks[word].trailing_zeros()
 }
 
 @inline(always)
+@overflow(wrap)
 priv fn next_key_end(s: Source, at: u64) -> u64 {
     if at >= s.origin && at < s.marked {
         let found = s.origin + next_mark(s.key_ends, at - s.origin)
@@ -133,6 +130,7 @@ priv fn next_key_end(s: Source, at: u64) -> u64 {
 }
 
 @inline(always)
+@overflow(wrap)
 priv fn next_text_stop(s: Source, at: u64) -> u64 {
     if at >= s.origin && at < s.marked {
         let found = s.origin + next_mark(s.text_stops, at - s.origin)
@@ -142,32 +140,38 @@ priv fn next_text_stop(s: Source, at: u64) -> u64 {
 }
 
 @inline(never)
+@overflow(wrap)
 priv fn scan_key_end(b: [u8], from: u64) -> u64 {
+    let bare_lo = std.simd.u8x64.load(BARE.lower, 0)
+    let bare_hi = std.simd.u8x64.load(BARE.upper, 0)
     let at = from
     while at + 64 <= b.len() {
         let block = std.simd.u8x64.load(b, at)
-        let bits = (!is_in(BARE, block & 15, block >> 4)).bitmask()
+        let bits = (!((std.simd.u8x64.swizzle(bare_lo, block & 15) & std.simd.u8x64.swizzle(bare_hi, block >> 4)) != 0)).bitmask()
         if bits != 0 { return at + bits.trailing_zeros() }
         at += 64
     }
     if at >= b.len() { return b.len() }
     let block = std.simd.u8x64.load_tail(b, at, 0)
-    let bits = (!is_in(BARE, block & 15, block >> 4)).bitmask()
+    let bits = (!((std.simd.u8x64.swizzle(bare_lo, block & 15) & std.simd.u8x64.swizzle(bare_hi, block >> 4)) != 0)).bitmask()
     std.num.min(at + bits.trailing_zeros(), b.len())
 }
 
 @inline(never)
+@overflow(wrap)
 priv fn scan_text_stop(b: [u8], from: u64) -> u64 {
+    let stop_lo = std.simd.u8x64.load(STOPS.lower, 0)
+    let stop_hi = std.simd.u8x64.load(STOPS.upper, 0)
     let at = from
     while at + 64 <= b.len() {
         let block = std.simd.u8x64.load(b, at)
-        let bits = is_in(STOPS, block & 15, block >> 4).bitmask()
+        let bits = ((std.simd.u8x64.swizzle(stop_lo, block & 15) & std.simd.u8x64.swizzle(stop_hi, block >> 4)) != 0).bitmask()
         if bits != 0 { return at + bits.trailing_zeros() }
         at += 64
     }
     if at >= b.len() { return b.len() }
     let block = std.simd.u8x64.load_tail(b, at, 0)
-    let bits = is_in(STOPS, block & 15, block >> 4).bitmask()
+    let bits = ((std.simd.u8x64.swizzle(stop_lo, block & 15) & std.simd.u8x64.swizzle(stop_hi, block >> 4)) != 0).bitmask()
     std.num.min(at + bits.trailing_zeros(), b.len())
 }
 
@@ -179,6 +183,7 @@ priv fn byte_at(b: [u8], at: u64) -> u8 { if at < b.len() { b[at] } else { 0 } }
 priv fn is_control(c: u8) -> bool { (c < 0x20 && c != '\t') || c == 0x7F }
 
 @inline(always)
+@overflow(wrap)
 priv fn skip_blanks(b: [u8], from: u64) -> u64 {
     let at = from
     while byte_at(b, at) == ' ' || byte_at(b, at) == '\t' { at += 1 }
@@ -186,16 +191,22 @@ priv fn skip_blanks(b: [u8], from: u64) -> u64 {
 }
 
 /// Whether a carriage return and a line feed stand at `at`.
+@overflow(wrap)
 priv fn is_crlf(b: [u8], at: u64) -> bool { byte_at(b, at) == '\r' && byte_at(b, at + 1) == '\n' }
 
 /// Skips blanks, comments and line breaks.
 @inline(always)
+@overflow(wrap)
 priv fn skip_lines(s: Source, from: u64) -> u64 fails { Stop } {
+    let at = from
+    while byte_at(s.bytes, at) == ' ' { at += 1 }
     // Everything that can be skipped starts with one of the smallest characters.
-    if byte_at(s.bytes, from) > '#' { return from }
-    skip_more_lines(s, from)?
+    if byte_at(s.bytes, at) > '#' { return at }
+    skip_more_lines(s, at)?
 }
 
+@cold
+@overflow(wrap)
 priv fn skip_more_lines(s: Source, from: u64) -> u64 fails { Stop } {
     let at = from
     loop {
@@ -215,6 +226,7 @@ priv fn skip_more_lines(s: Source, from: u64) -> u64 fails { Stop } {
 }
 
 /// Skips a comment up to its line break.
+@overflow(wrap)
 priv fn skip_comment(s: Source, from: u64) -> u64 fails { Stop } {
     let at = next_text_stop(s, from)
     // Quotes and backslashes mean nothing here.
@@ -226,11 +238,14 @@ priv fn skip_comment(s: Source, from: u64) -> u64 fails { Stop } {
 
 /// Skips blanks, a comment and the line break. Anything else is refused.
 @inline(always)
+@overflow(wrap)
 priv fn end_line(s: Source, from: u64) -> u64 fails { Stop } {
     if byte_at(s.bytes, from) == '\n' { return from + 1 }
     end_other_line(s, from)?
 }
 
+@cold
+@overflow(wrap)
 priv fn end_other_line(s: Source, from: u64) -> u64 fails { Stop } {
     let at = skip_blanks(s.bytes, from)
     if byte_at(s.bytes, at) == '#' { at = skip_comment(s, at)? }

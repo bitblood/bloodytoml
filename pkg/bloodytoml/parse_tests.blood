@@ -277,3 +277,76 @@ test "looking at a document allocates nothing" {
     assert std.perf.heap_allocs() == before
     assert seen > 10_000
 }
+
+test "signed short integers parse accurately and reject leading zeros" {
+    let doc = parse("a = -0\nb = +0\nc = -1\nd = +42\ne = -999999999999999999\nf = +999999999999999999\ng = [-1, +2, -3, 0]\nh = -9223372036854775808\ni = -1.5\n")?
+    let r = doc.root()
+    assert r.get("a").map { move n => n.as_i64() } == .Some(.Some(0))
+    assert r.get("b").map { move n => n.as_i64() } == .Some(.Some(0))
+    assert r.get("c").map { move n => n.as_i64() } == .Some(.Some(-1))
+    assert r.get("d").map { move n => n.as_i64() } == .Some(.Some(42))
+    assert r.get("e").map { move n => n.as_i64() } == .Some(.Some(-999_999_999_999_999_999))
+    assert r.get("f").map { move n => n.as_i64() } == .Some(.Some(999_999_999_999_999_999))
+    let .Some(g) = r.get("g") else { return std.test.fail_msg("missing g") }
+    assert g.at(0).map { move n => n.as_i64() } == .Some(.Some(-1))
+    assert g.at(1).map { move n => n.as_i64() } == .Some(.Some(2))
+    assert g.at(2).map { move n => n.as_i64() } == .Some(.Some(-3))
+    assert r.get("h").map { move n => n.as_i64() } == .Some(.Some(-9_223_372_036_854_775_807 - 1))
+    assert r.get("i").map { move n => n.as_f64() } == .Some(.Some(-1.5))
+    assert (try parse("x = -01\n")).is_err()
+    assert (try parse("x = +01\n")).is_err()
+}
+
+test "truncated utf8 across ascii window boundary reports exact offset" {
+    let buf: Vec<u8> = Vec.with_capacity(MARK_WINDOW + 32)
+    buf.push_bytes("s = \"")
+    while buf.len() < MARK_WINDOW - 1 { buf.push('a') }
+    // Incomplete 3-byte UTF-8 lead at byte 4095 followed by pure ASCII in window 2.
+    buf.push(0xE2)
+    buf.push_bytes("aaaa\"\n")
+    let .Some(e) = (try parse(buf)).err() else { return std.test.fail_msg("accepted") }
+    assert e.kind == .NotUtf8
+    assert e.offset == MARK_WINDOW - 1
+}
+
+@budget(max_heap_allocs: 0)
+priv fn parse_into_under_budget(mut doc: Doc, text: str) -> u64 fails { Error } {
+    doc.parse_into(text)?
+    doc.node_count()
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn parse_view_under_budget(mut scratch: Scratch, text: str) -> u64 fails { Error } {
+    scratch.parse_view(text)?.len()
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn walk_doc_under_budget(doc: Doc) -> u64 {
+    let root = doc.root()
+    let seen: u64 = 0
+    for id in 0..doc.node_count() {
+        let .Some(node) = root.node(id) else { break }
+        if node.key_bytes() is .Some(key) { seen += key.len() }
+        if node.as_str_bytes() is .Some(text) { seen += text.len() }
+        seen += node.index() ?? 0
+    }
+    seen
+}
+
+test "warmed Doc.parse_into, Scratch.parse_view, and Doc walk satisfy zero-alloc budgets" {
+    let texts = texts_of_all_kinds()
+    let doc = Doc.new()
+    let scratch = Scratch.new()
+    for i in 0..texts.len() {
+        doc.parse_into(texts[i])?
+        let _ = scratch.parse_view(texts[i])?
+    }
+    let nodes: u64 = 0
+    for i in 0..texts.len() {
+        nodes += parse_into_under_budget(mut doc, texts[i])?
+        nodes += parse_view_under_budget(mut scratch, texts[i])?
+    }
+    assert nodes > 20_000
+    doc.parse_into(texts[3])?
+    assert walk_doc_under_budget(doc) > 10_000
+}

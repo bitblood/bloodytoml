@@ -110,3 +110,20 @@ test "a comment ends at its line break and holds no control character" {
         }
     }
 }
+
+test "scan_multiline_stop matches exact stop set for all bytes and offsets" {
+    let buf = Vec.filled<u8>(72, 'x')
+    let modes: [(u8, bool); 2] = [('"', true), ('\'', false)]
+    for (quote, escape) in modes {
+        for byte_val in 0u64..256 {
+            let c = byte_val.to_u8()
+            let should_stop = c == quote || (escape && c == '\\') || (c < 0x20 && c != '\t' && c != '\n') || c == 0x7F
+            for pos in [0u64, 1, 15, 31, 63, 64, 71] {
+                buf[pos] = c
+                let found = scan_multiline_stop(buf.view_of(), 0, quote, escape)
+                assert found == (if should_stop { pos } else { buf.len() })
+                buf[pos] = 'x'
+            }
+        }
+    }
+}

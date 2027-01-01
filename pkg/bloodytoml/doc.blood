@@ -86,12 +86,15 @@ priv const SCATTERED: u8 = 8
 
 /// Two small numbers in one large one.
 @inline(always)
+@overflow(wrap)
 priv fn two(first: u32, second: u32) -> u64 { first.to_u64() | (second.to_u64() << 32) }
 
 @inline(always)
+@overflow(wrap)
 priv fn first_of(bits: u64) -> u32 { (bits & 0xFFFF_FFFF).to_u32() }
 
 @inline(always)
+@overflow(wrap)
 priv fn second_of(bits: u64) -> u32 { (bits >> 32).to_u32() }
 
 @inline(always)
@@ -99,6 +102,7 @@ priv fn has(rec: Rec, flag: u8) -> bool { rec.flags & flag != 0 }
 
 /// Elements of an array or keys of a table. Means nothing for other kinds.
 @inline(always)
+@overflow(wrap)
 priv fn count_of(rec: Rec) -> u32 { second_of(rec.bits) }
 
 /// Arena storage shared by [[Doc]] and [[Scratch]].
@@ -110,13 +114,12 @@ priv struct Store {
     /// Lists of children for all [[SCATTERED]] arrays and tables, see `add_scattered`.
     priv slots: Vec<u32>
     priv index: Index
-    priv marks: Marks
 }
 
 priv fn new_store() -> Store {
     let nodes = Vec.with_capacity<Rec>(16)
     nodes.push(root_rec())
-    Store { text: [], nodes: move nodes, slots: [], index: new_child_index(), marks: Marks { key_ends: [], text_stops: [] } }
+    Store { text: [], nodes: move nodes, slots: [], index: new_child_index() }
 }
 
 /// A TOML text that was read. Keeps its memory when it reads the next one, see [[Doc.parse_into]].
@@ -164,6 +167,7 @@ priv fn clear_nodes(mut store: Store) {
     store.slots.clear()
     store.index.size = 0
     store.index.used = 0
+    store.index.last_size = 0
 }
 
 priv fn root_rec() -> Rec {
@@ -218,6 +222,9 @@ pub fn Node.len(n: Node) -> u64 {
     }
 }
 
+/// Whether this array or table has no entries (also true for scalars).
+pub fn Node.is_empty(n: Node) -> bool { n.len() == 0 }
+
 /// The element of an array, or the value of a table's key, by its place in the text.
 pub fn Node.at(n: Node, index: u64 = 0) -> Option<Node> from { n } {
     if index >= n.len() { return .None }
@@ -226,6 +233,7 @@ pub fn Node.at(n: Node, index: u64 = 0) -> Option<Node> from { n } {
 
 /// Number of the child at `index`, which must be less than their count.
 @inline(always)
+@overflow(wrap)
 priv fn child_at(store: Store, rec: Rec, index: u64) -> u32 {
     let place = first_of(rec.bits).to_u64() + index
     if has(rec, SCATTERED) { store.slots[place] } else { place.to_u32() }
@@ -236,6 +244,8 @@ priv fn child_at(store: Store, rec: Rec, index: u64) -> u32 {
 ///
 /// A list has room for 4, 8, 16 or more. One that is full moves to the end of `slots` and gets twice
 /// the room, so a child is moved once on average, however many there are.
+@cold
+@overflow(wrap)
 priv fn add_scattered(mut store: Store, rec: Rec, id: u32) -> u32 {
     let count = count_of(rec).to_u64()
     let first = first_of(rec.bits).to_u64()
@@ -266,6 +276,7 @@ pub fn Node.parent(n: Node) -> Option<Node> from { n } {
 }
 
 /// The next element or key around the same table or array.
+@overflow(wrap)
 pub fn Node.next_sibling(n: Node) -> Option<Node> from { n } {
     let index = n.index()? + 1
     let up = n.store.nodes[n.rec().parent.to_u64()]
@@ -289,8 +300,9 @@ pub fn Node.key_is(n: Node, key: str) -> bool {
     if n.key_bytes() is .Some(bytes) { std.bytes.eq(bytes, key) } else { false }
 }
 
+@inline(always)
 priv fn Node.has_key(n: Node) -> bool {
-    n.id != 0 && n.store.nodes[n.rec().parent.to_u64()].kind == .Table
+    is_name(name_of(n.rec()))
 }
 
 priv fn key_of(store: Store, src: [u8], id: u32) -> [u8] from { store, src } {
@@ -321,7 +333,9 @@ pub fn Node.raw(n: Node) -> [u8] from { n } { n.src[n.rec().start.to_u64()..n.re
 pub fn Node.place(n: Node) -> Place { place_at(n.src, n.rec().start.to_u64()) }
 
 /// Counts lines up to `offset`, so it takes longer the later that is.
-pub fn place_at(text: [u8], offset: u64) -> Place {
+@cold
+@overflow(wrap)
+priv fn place_at(text: [u8], offset: u64) -> Place {
     let line: u64 = 1
     let start: u64 = 0
     let stop = std.num.min(offset, text.len())
@@ -338,6 +352,7 @@ pub fn place_at(text: [u8], offset: u64) -> Place {
 }
 
 /// Bytes of a string. Nothing for other kinds.
+@overflow(wrap)
 pub fn Node.as_str_bytes(n: Node) -> Option<[u8]> from { n } {
     if n.rec().kind != .Str { return .None }
     let from = first_of(n.rec().bits).to_u64()

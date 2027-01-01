@@ -146,3 +146,28 @@ test "an error is one readable line" {
     let whole = error_at(.InputTooLarge { max: 3 }, "", 1, 1, 0)
     assert "$whole" == "line 1, column 1: the text is larger than 3 bytes"
 }
+
+test "Error.show_in renders source line and caret for LF, CRLF, and empty input" {
+    let src = "[server]\nport = \"bad\"\n"
+    let doc = parse(src)?
+    let res = try doc.root().need_u64("server.port")
+    let .Err(err) = res else {
+        assert false
+        return
+    }
+    let rendered = err.show_in(src)
+    assert rendered.contains("line 2, column 8:")
+    assert rendered.contains("2 | port = \"bad\"")
+    assert rendered.contains("  |        ^")
+
+    let crlf = "a = 1\r\nb = [\r\n"
+    let res2 = try parse(crlf)
+    let .Err(err2) = res2 else {
+        assert false
+        return
+    }
+    let rendered2 = err2.show_in(crlf)
+    assert !rendered2.contains("\r")
+    assert rendered2.contains("^")
+    assert err.show_in("") == "${err}"
+}

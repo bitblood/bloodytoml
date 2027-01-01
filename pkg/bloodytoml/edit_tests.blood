@@ -333,3 +333,24 @@ test "set_comment is refused where a comment would hide something or has no line
     editor.set_comment("d.e", "tab\tinside")?
     assert editor.comment("d.e")? == .Some("tab\tinside")
 }
+
+test "Editor.raw, Editor.into_doc, and atomic Editor.batch" {
+    let src = "# cfg\n[server]\nhost = \"127.0.0.1\"\nport = 8080\n"
+    let e = Editor.open(src)?
+    assert std.bytes.eq(e.raw(), src)
+
+    let failed: Result<(), EditError> = try e.batch { mut tx =>
+        tx.set("server.port", .Int { value: 9090 })?
+        tx.push("server.host", .Int { value: 1 })?
+    }
+    assert failed.is_err()
+    assert e.text() == src
+
+    e.batch { mut tx =>
+        tx.set("server.host", .Str { value: "0.0.0.0" })?
+        tx.set("server.port", .Int { value: 9090 })?
+    }?
+    let doc = (move e).into_doc()
+    assert doc.root().need_str("server.host")? == "0.0.0.0"
+    assert doc.root().need_u64("server.port")? == 9090
+}

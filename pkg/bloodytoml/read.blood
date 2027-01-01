@@ -141,20 +141,34 @@ pub fn Node.u64_or(n: Node, name: str, fallback: u64) -> u64 fails { Error } { n
 /// something else, see [[Node.need]].
 pub fn Node.f64_or(n: Node, name: str, fallback: f64) -> f64 fails { Error } { n.opt_f64(name)? ?? fallback }
 
+/// A date, time, or date-time, or `fallback` when it is missing. Fails when it is something else, see
+/// [[Node.need]].
+pub fn Node.datetime_or(n: Node, name: str, fallback: DateTime) -> DateTime fails { Error } {
+    n.opt_datetime(name)? ?? fallback
+}
+
 /// The node at the end of a name, or nothing when a part of the name is missing.
+@overflow(wrap)
 priv fn opt_node(n: Node, name: str) -> Option<Node> from { n } fails { Error } {
-    if n.find(name)? is .Some(node) { return .Some(node) }
-    let steps = steps_of(name) catch { BadName { .. } => return .None }
-    let (last, taken) = last_on_the_way(n, steps)
-    match steps[taken] {
-        .Key { .. } => if !last.is_table() { fail wrong_kind(last, "a table") }
-        .Index { .. } => if !last.is_array() { fail wrong_kind(last, "an array") }
+    let steps = steps_of(name) catch { BadName { at } => fail name_error(name, at) }
+    let at = n
+    for i in 0..steps.len() {
+        let .Some(next) = step_from(at.store, at.src, at.id, steps[i]) else {
+            match steps[i] {
+                .Key { .. } => if !at.is_table() { fail wrong_kind(at, "a table") }
+                .Index { .. } => if !at.is_array() { fail wrong_kind(at, "an array") }
+            }
+            return .None
+        }
+        at = Node { store: n.store, src: n.src, id: next }
     }
-    .None
+    .Some(at)
 }
 
 /// The last node there is on the way a name leads, and how many of its steps lead there. For a name whose
 /// end is missing.
+@cold
+@overflow(wrap)
 priv fn last_on_the_way(n: Node, steps: Vec<Step>) -> (Node, u64) from { n } {
     let at = n
     for i in 0..steps.len() - 1 {
@@ -165,6 +179,7 @@ priv fn last_on_the_way(n: Node, steps: Vec<Step>) -> (Node, u64) from { n } {
 }
 
 /// The error for a name whose end is missing, at the table or array it should be in.
+@cold
 priv fn missing(n: Node, name: str, want: str) -> Error {
     let steps = steps_of(name) catch { BadName { at } => return name_error(name, at) }
     let (last, taken) = last_on_the_way(n, steps)
@@ -182,21 +197,25 @@ priv fn missing(n: Node, name: str, want: str) -> Error {
 }
 
 /// The error for a value of another kind.
+@cold
 priv fn wrong_kind(n: Node, want: str) -> Error {
     error_near(n, .WrongType { want: want.clone(), got: kind_in_words(n.kind()) }, n.path())
 }
 
 /// The error for a value of the right kind that still does not fit.
+@cold
 priv fn wrong_value(n: Node, want: str) -> Error {
     error_near(n, .WrongType { want: want.clone(), got: text_of(n.raw()) }, n.path())
 }
 
 /// An error about `key`, at the place of `n`.
+@cold
 priv fn error_near(n: Node, move kind: ErrorKind, move key: str) -> Error {
     let place = n.place()
     Error { kind: move kind, key: move key, line: place.line, column: place.column, offset: n.span().start }
 }
 
+@cold
 priv fn kind_in_words(kind: Kind) -> str {
     match kind {
         .Str => "a string"

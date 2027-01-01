@@ -12,9 +12,9 @@ test "every byte is marked as the grammar says, wherever it stands in a block" {
     for before in 0..66u64 {
         let b: Vec<u8> = Vec.filled(before, 'a')
         for c in 0..256u64 { b.push(c.to_u8()) }
-        let marks = Marks { key_ends: [], text_stops: [] }
-        mark_text(mut marks, b)
-        let s = source_of(marks, b)
+        let marks = WindowMarks { key_ends: [0; 66], text_stops: [0; 66] }
+        let _ = mark_window(mut marks, b, 0, MARK_WINDOW)
+        let s = window_source_of(marks, b)
         for i in 0..b.len() {
             let is_bare = std.bytes.find_byte(BARE_BYTES, 0, BARE_BYTES.len(), b[i]) < BARE_BYTES.len()
             assert (next_mark(s.key_ends, i) == i) == !is_bare
@@ -24,16 +24,30 @@ test "every byte is marked as the grammar says, wherever it stands in a block" {
 }
 
 test "a search ends at the end of the text, also in memory that was used before" {
-    let marks = Marks { key_ends: [], text_stops: [] }
+    let marks = WindowMarks { key_ends: [0; 66], text_stops: [0; 66] }
     let quotes: Vec<u8> = Vec.filled(300, '"')
     for len in 0..200u64 {
-        mark_text(mut marks, quotes)
+        let _ = mark_window(mut marks, quotes, 0, MARK_WINDOW)
         let b: Vec<u8> = Vec.filled(len, 'a')
-        mark_text(mut marks, b)
-        let s = source_of(marks, b)
+        let _ = mark_window(mut marks, b, 0, MARK_WINDOW)
+        let s = window_source_of(marks, b)
         for at in 0..len + 1 {
             assert next_mark(s.key_ends, at) == len
             assert next_mark(s.text_stops, at) == len
         }
     }
+}
+
+test "window marks report ascii vs non-ascii in body and tail" {
+    let wm = WindowMarks { key_ends: [0; 66], text_stops: [0; 66] }
+    assert mark_window(mut wm, "", 0, MARK_WINDOW)
+    assert mark_window(mut wm, "a = 1\nb = \"hello\"\n", 0, MARK_WINDOW)
+    assert !mark_window(mut wm, "\u{feff}a = 1\n", 0, MARK_WINDOW)
+    let big: Vec<u8> = Vec.filled(MARK_WINDOW + 17, 'a')
+    assert mark_window(mut wm, big, 0, MARK_WINDOW)
+    assert wm.marked == MARK_WINDOW
+    big[MARK_WINDOW + 10] = 0xC3
+    assert mark_window(mut wm, big, 0, MARK_WINDOW)
+    assert !mark_window(mut wm, big, MARK_WINDOW, MARK_WINDOW)
+    assert wm.marked == big.len()
 }

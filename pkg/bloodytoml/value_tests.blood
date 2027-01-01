@@ -395,3 +395,37 @@ test "a table finds what a plain list of its keys holds" (seed: u64) {
         assert table.get(list[i].0) is .Some(value) && value.as_i64() == .Some(list[i].1)
     }
 }
+
+test "Value borrowed container accessors, is_empty, default at(), and fallible modify" {
+    let s: Value = .Str { value: "hi" }
+    let a: Value = .Array { items: [.Int { value: 10 }, .Int { value: 20 }] }
+    let empty_a: Value = .Array { items: [] }
+    let t = Table.new()
+    t.insert("k", .Int { value: 1 })
+    let tv: Value = .Table { table: t }
+
+    assert !a.is_empty()
+    assert empty_a.is_empty()
+    assert !tv.is_empty()
+    assert a.at() == .Some(.Int { value: 10 })
+    assert a.as_array().is_some()
+    assert tv.as_table().is_some()
+    assert s.as_array().is_none()
+    assert s.as_table().is_none()
+
+    let failed: Result<bool, NotFound> = try tv.modify_table { mut tbl =>
+        tbl.insert("temp", .Int { value: 2 })
+        fail NotFound {}
+    }
+    assert failed.is_err()
+    assert tv is .Table { .. }
+    assert tv.get("temp") == .Some(.Int { value: 2 })
+
+    let arr_failed: Result<bool, NotFound> = try a.modify_array { mut items =>
+        items.push(.Int { value: 30 })
+        fail NotFound {}
+    }
+    assert arr_failed.is_err()
+    assert a is .Array { .. }
+    assert a.len() == 3
+}

@@ -111,3 +111,41 @@ test "every float reads back to the same bits" (seed: u64) {
         assert number_of(std.json.encode(value)) == "float ${std.f64.to_bits(value)}"
     }
 }
+
+test "HEX and WORD_BYTE lookup tables match byte predicates" {
+    for i in 0u64..256 {
+        let c = i.to_u8()
+        let want_hex: u8 = if c >= '0' && c <= '9' {
+            c - '0'
+        } else if c >= 'a' && c <= 'f' {
+            c - 'a' + 10
+        } else if c >= 'A' && c <= 'F' {
+            c - 'A' + 10
+        } else {
+            0xFF
+        }
+        assert HEX[i] == want_hex
+        assert (WORD_BYTE[i] == 1) == is_word_byte(c)
+    }
+}
+
+test "float fast path boundary cases match std.num.parse_f64_bytes" {
+    let cases = [
+        "99999999999999.9",
+        "999999999999999e22",
+        "999999999999999e-22",
+        "999999999999999e23",
+        "999999999999999e-23",
+        "1234567890123456.0",
+        "-0.0000000000000000000000",
+        "-0e9999",
+        "0.0000000000000000000001",
+        "0.00000000000000000000001",
+        "0.${std.text.repeat("0", 1000)}1e1000",
+        "0.${std.text.repeat("0", 1000)}1e1001",
+    ]
+    for text in cases {
+        let want = std.f64.to_bits(std.num.parse_f64_bytes(text) catch { std.Malformed { .. } => 0.0 })
+        assert number_of(text) == "float ${want}"
+    }
+}
