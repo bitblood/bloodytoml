@@ -1,0 +1,12 @@
+Package {
+    name: "bloodytoml_rules"
+    src: "."
+    caps: []
+    deps: [
+        Dep { name: "bloodytoml", source: .Workspace }
+        Dep { name: "toml", source: .Blood }
+    ]
+    test_deps: [
+        Dep { name: "bloodytoml_suite", source: .Workspace }
+    ]
+}

@@ -1,0 +1,48 @@
+namespace bloodytoml_rules
+
+// Steps are only counted in the VM, where tests that draw from a tape run. The eight seeds of a
+// normal run share the shapes.
+
+@tag("vm")
+test "R4 twice the text takes twice the steps" (seed: u64, mut t: std.Tape) {
+    let n = 60 + t.pick(60)
+    let broken = ""
+    for i in 0..SLOW.len() {
+        if i % 8 != seed % 8 { continue }
+        let once = steps_to_read(.Sound, slow_text(SLOW[i], n), WIDE_OPEN)
+        let twice = steps_to_read(.Sound, slow_text(SLOW[i], 2 * n), WIDE_OPEN)
+        broken.push(grows_with_text(SLOW[i], once, twice, 215) ?? "")
+        if once == 0 { broken.push("nothing was counted, this needs the VM\n") }
+    }
+    assert broken == ""
+}
+
+@tag("vm")
+test "R4 keys that look alike cost no more than others" (seed: u64, mut t: std.Tape) {
+    let n = 200 + t.pick(56)
+    let once = steps_to_read(.Sound, lookalike_text(n), WIDE_OPEN)
+    let twice = steps_to_read(.Sound, lookalike_text(2 * n), WIDE_OPEN)
+    let others = steps_to_read(.Sound, slow_text(.ManyKeys, 2 * n), WIDE_OPEN)
+    assert once > 0 && twice * 100 <= once * 215 && twice <= 3 * others
+}
+
+test "R4 keys that look alike are refused as such, and read with another seed" {
+    let text = lookalike_text(512)
+    assert (try bloodytoml.parse(text)) is .Err(e) && e.kind == .LookalikeKeys
+    let doc = bloodytoml.parse(text, hash_seed: 1)?
+    assert doc.root().len() == 512
+}
+
+test "R4 twice the text takes twice the memory" {
+    let broken = ""
+    for shape in SLOW {
+        let once = heap_to_read(.Sound, .View, slow_text(shape, 1000), WIDE_OPEN)
+        let twice = heap_to_read(.Sound, .View, slow_text(shape, 2000), WIDE_OPEN)
+        broken.push(grows_with_text(shape, once, twice, 215) ?? "")
+    }
+    assert broken == ""
+}
+
+test "R4 a text far over a limit takes almost no memory" {
+    assert stops_early(.Sound, .View, false).is_none()
+}

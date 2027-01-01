@@ -1,0 +1,229 @@
+namespace bloodytoml_testkit
+
+/// Assert that `err.kind` equals `expected_kind`, reporting full error context on mismatch.
+pub fn assert_error_matches(
+    err: bloodytoml.Error,
+    expected_kind: bloodytoml.ErrorKind,
+) needs { std.test.Asserts } {
+    if err.kind != expected_kind {
+        std.test.fail_msg(
+            "expected error kind ${expected_kind}, got ${err.kind} (${err})",
+        )
+    }
+}
+
+/// Assert that `err.kind` equals `expected_kind`, reporting full edit error context on mismatch.
+pub fn assert_edit_error_matches(
+    err: bloodytoml.EditError,
+    expected_kind: bloodytoml.EditErrorKind,
+) needs { std.test.Asserts } {
+    if err.kind != expected_kind {
+        std.test.fail_msg(
+            "expected edit error kind ${expected_kind}, got ${err.kind} (${err})",
+        )
+    }
+}
+
+/// Assert that `input` parses cleanly under `h.options` and return the parsed `Doc`.
+pub fn Harness.assert_parses(h: Harness, input: [u8]) -> bloodytoml.Doc needs { std.test.Asserts } {
+    match try bloodytoml.parse(input, h.options) {
+        .Ok(doc) => doc
+        .Err(err) => {
+            std.test.fail_msg(
+                "expected valid ${spec_label(h.options.spec)}, failed with: ${err}",
+            )
+            bloodytoml.Doc.new()
+        }
+    }
+}
+
+/// Assert that `input` fails to parse under `h.options` with `expected_kind` and return the `Error`.
+pub fn Harness.assert_parse_error(
+    h: Harness,
+    input: [u8],
+    expected_kind: bloodytoml.ErrorKind,
+) -> bloodytoml.Error needs { std.test.Asserts } {
+    let checked: Result<bloodytoml.Error, str> = match try bloodytoml.parse(input, h.options) {
+        .Err(err) => {
+            if err.kind == expected_kind {
+                .Ok(err)
+            } else {
+                .Err("expected ${spec_label(h.options.spec)} error ${expected_kind}, got ${err.kind} (${err})")
+            }
+        }
+        .Ok(_) => .Err("expected ${spec_label(h.options.spec)} parse error ${expected_kind}, but parse succeeded")
+    }
+    expect_ok(move checked)
+}
+
+/// Assert that `input` fails to parse with `expected_kind` at 1-based `(line, column)`.
+pub fn Harness.assert_parse_error_at(
+    h: Harness,
+    input: [u8],
+    expected_kind: bloodytoml.ErrorKind,
+    line: u64,
+    column: u64,
+) -> bloodytoml.Error needs { std.test.Asserts } {
+    let err = h.assert_parse_error(input, expected_kind)
+    if err.line != line || err.column != column {
+        std.test.fail_msg(
+            "expected error ${expected_kind} at line ${line}, column ${column}; got line ${err.line}, column ${err.column} (${err})",
+        )
+    }
+    err
+}
+
+/// Assert that two TOML inputs parse to semantically identical `Table`s (same keys, order, and values).
+pub fn Harness.assert_same_table(
+    h: Harness,
+    left: [u8],
+    right: [u8],
+) needs { std.test.Asserts } {
+    let ldoc = h.assert_parses(left)
+    let rdoc = h.assert_parses(right)
+    let lt = ldoc.to_table()
+    let rt = rdoc.to_table()
+    if lt != rt {
+        std.test.fail_msg("TOML tables differ:\n  left:  ${lt}\n  right: ${rt}")
+    }
+}
+
+/// Assert that parsing `input`, emitting TOML 1.0, and re-parsing under both TOML 1.0 and 1.1
+/// produces the exact same `Table`, returning the emitted TOML text.
+pub fn Harness.assert_emit_roundtrip(
+    h: Harness,
+    input: [u8],
+) -> str needs { std.test.Asserts } {
+    let original = h.assert_parses(input)
+    let expected = original.to_table()
+    let emitted = original.emit(h.emit_options)
+    let v10 = harness_v1_0().assert_parses(emitted)
+    if v10.to_table() != expected {
+        std.test.fail_msg(
+            "emit roundtrip under TOML 1.0 changed table:\n  before: ${expected}\n  after:  ${v10.to_table()}\n  emitted:\n${emitted}",
+        )
+    }
+    let v11 = harness_v1_1().assert_parses(emitted)
+    if v11.to_table() != expected {
+        std.test.fail_msg(
+            "emit roundtrip under TOML 1.1 changed table:\n  before: ${expected}\n  after:  ${v11.to_table()}",
+        )
+    }
+    emitted
+}
+
+/// Assert that formatting `text` preserves its parsed `Table` and is idempotent on a second pass,
+/// returning the formatted text.
+pub fn Harness.assert_format_stable(
+    h: Harness,
+    text: str,
+) -> str needs { std.test.Asserts } {
+    let before = h.assert_parses(text).to_table()
+    let once_res: Result<str, str> = match try h.format(text) {
+        .Ok(s) => .Ok(s)
+        .Err(e) => .Err("first format failed: ${e}")
+    }
+    let once = expect_ok(move once_res)
+    let twice_res: Result<str, str> = match try h.format(once) {
+        .Ok(s) => .Ok(s)
+        .Err(e) => .Err("second format failed: ${e}")
+    }
+    let twice = expect_ok(move twice_res)
+    if once != twice {
+        std.test.fail_msg("format is not idempotent:\n  once:\n${once}\n  twice:\n${twice}")
+    }
+    let after = h.assert_parses(once).to_table()
+    if !h.format_options.sort_keys && before != after {
+        std.test.fail_msg("format changed table values:\n  before: ${before}\n  after:  ${after}")
+    }
+    once
+}
+
+/// Assert that `value` encodes to TOML and decodes back to an equal `T`.
+pub fn Harness.assert_typed_roundtrip<T: std.Json + Eq + Show>(
+    h: Harness,
+    value: T,
+) -> str needs { std.test.Asserts } {
+    let encoded_res: Result<str, str> = match try bloodytoml.encode(value, h.emit_options) {
+        .Ok(s) => .Ok(s)
+        .Err(e) => .Err("encode failed for ${value}: ${e}")
+    }
+    let encoded = expect_ok(move encoded_res)
+    let decoded_res = try bloodytoml.decode<T>(encoded, h.options)
+    match decoded_res {
+        .Err(e) => std.test.fail_msg("decode failed for encoded TOML:\n${encoded}\nerror: ${e}")
+        .Ok(decoded) => {
+            if decoded != value {
+                std.test.fail_msg(
+                    "typed roundtrip mismatch:\n  expected: ${value}\n  actual:   ${decoded}\n  toml:\n${encoded}",
+                )
+            }
+        }
+    }
+    encoded
+}
+
+/// Assert that editing `text` with `op` succeeds, updates `changed_path` to `expected_value`,
+/// keeps every substring in `preserved_snippets` (such as comments or untouched lines) intact,
+/// and leaves the resulting document valid under `h.options`.
+pub fn Harness.assert_edit_preserves(
+    h: Harness,
+    text: str,
+    op: (mut bloodytoml.Editor) -> Result<(), bloodytoml.EditError>,
+    changed_path: str,
+    expected_value: bloodytoml.Value,
+    preserved_snippets: [str],
+) -> str needs { std.test.Asserts } {
+    let editor_res: Result<bloodytoml.Editor, str> = match try h.open_editor(text) {
+        .Ok(e) => .Ok(e)
+        .Err(err) => .Err("failed to open editor: ${err}")
+    }
+    let editor = expect_ok(move editor_res)
+    if op(mut editor) is .Err(err) {
+        std.test.fail_msg("edit unexpectedly failed: ${err}")
+        return text.clone()
+    }
+    let after = editor.text()
+    let reparsed = h.assert_parses(after)
+    let found_res: Result<Option<bloodytoml.Value>, str> = match try reparsed.root().find(changed_path) {
+        .Ok(.Some(node)) => .Ok(.Some(node.to_value()))
+        .Ok(.None) => .Ok(.None)
+        .Err(err) => .Err("find(`${changed_path}`) failed after edit: ${err}")
+    }
+    let found = expect_ok(move found_res)
+    let matched = match found {
+        .Some(v) => v == expected_value
+        .None => false
+    }
+    if !matched {
+        std.test.fail_msg(
+            "edited value at `${changed_path}` mismatch:\n  expected: ${expected_value}\n  actual:   ${found}\n  text:\n${after}",
+        )
+    }
+    for snippet in preserved_snippets {
+        if !after.contains(snippet) {
+            std.test.fail_msg(
+                "edit lost expected snippet `${snippet}`:\n  before:\n${text}\n  after:\n${after}",
+            )
+        }
+    }
+    after
+}
+
+/// Assert that `doc.to_json()` parses back via `Value.from_json` and matches `doc.root().to_value()`
+/// for JSON-compatible documents (no datetimes or non-finite floats).
+pub fn assert_json_roundtrip(doc: bloodytoml.Doc) -> str needs { std.test.Asserts } {
+    let json = doc.to_json()
+    let parsed_res: Result<bloodytoml.Value, str> = match try bloodytoml.Value.from_json(json) {
+        .Ok(v) => .Ok(v)
+        .Err(e) => .Err("Value.from_json failed on emitted JSON:\n${json}\nerror: ${e}")
+    }
+    let parsed = expect_ok(move parsed_res)
+    let expected = doc.root().to_value()
+    if parsed != expected {
+        std.test.fail_msg(
+            "JSON roundtrip mismatch:\n  expected: ${expected}\n  actual:   ${parsed}\n  json:\n${json}",
+        )
+    }
+    json
+}

@@ -1,0 +1,318 @@
+/// Edits inside of arrays and inline tables. New entries are set apart like the ones beside them.
+namespace bloodytoml
+
+/// How two neighbours are set apart.
+@derive(Copy)
+priv struct Seam {
+    /// Whether the comma stands on a line of its own.
+    priv comma_breaks: bool
+    /// The blanks before the comma on its line.
+    priv comma: Span
+    /// Whether the second one stands on another line than the comma.
+    priv item_breaks: bool
+    /// The blanks before it on its line.
+    priv item: Span
+}
+
+/// The first comma from `from` on that is not in a comment.
+priv fn comma_between(b: [u8], from: u64, to: u64) -> Option<u64> {
+    let at = from
+    while at < to {
+        if b[at] == ',' { return .Some(at) }
+        at = if b[at] == '#' { line_stop(b, at) } else { at + 1 }
+    }
+    .None
+}
+
+priv fn seam_between(b: [u8], one: Item, other: Item) -> Seam {
+    let comma = comma_between(b, one.end, other.start) ?? one.end
+    let comma_breaks = has_break(b, one.end, comma)
+    let item_breaks = has_break(b, comma, other.start)
+    Seam {
+        comma_breaks: comma_breaks,
+        comma: Span { start: if comma_breaks { line_head(b, comma) } else { one.end }, end: comma },
+        item_breaks: item_breaks,
+        item: Span { start: if item_breaks { line_head(b, other.start) } else { comma + 1 }, end: other.start },
+    }
+}
+
+/// How a new entry is set apart that goes behind entry `i`, or before it when it is the first of all.
+priv fn seam_at(b: [u8], found: Brackets, i: u64) -> Seam {
+    let count = found.items.len()
+    if i + 1 < count { return seam_between(b, found.items[i], found.items[i + 1]) }
+    if count > 1 { return seam_between(b, found.items[i - 1], found.items[i]) }
+    let item = found.items[i]
+    let alone = starts_line(b, found, item)
+    Seam { comma_breaks: false, comma: NO_BLANKS, item_breaks: alone, item: if alone { indent_span(b, item.start) } else { NO_BLANKS } }
+}
+
+/// Whether the entry is the first thing on its line.
+priv fn starts_line(b: [u8], found: Brackets, item: Item) -> bool {
+    let head = line_head(b, item.start)
+    head > found.open && after_blanks(b, head) == item.start
+}
+
+/// Writes the comma and what goes around it.
+priv fn push_seam(mut out: std.bytes.Bytes, o: Outline, seam: Seam) {
+    if seam.comma_breaks { out.push_str(o.newline) }
+    push_span(mut out, o.b, seam.comma)
+    out.push_byte(',')
+    if seam.item_breaks { out.push_str(o.newline) }
+    if !seam.item_breaks && seam.item.start == seam.item.end && seam.item.end == 0 { out.push_byte(' ') }
+    push_span(mut out, o.b, seam.item)
+}
+
+/// Adds a pair behind the last one, or behind the last one of a table made by dotted keys.
+priv fn add_to_brackets(o: Outline, host: u64, table: u64, keys: [str], text: [u8]) -> Patch {
+    let found = brackets_of(o.b, node_at(o, host), [])
+    let index = found.items.len()
+    while index > 0 && !is_within(node_at(o, found.items[index - 1].id), table) { index -= 1 }
+    let tight = index > 0 && is_tight(o.b, node_at(o, found.items[index - 1].id))
+    let out = std.bytes.Bytes.new()
+    push_names(mut out, node_at(o, table), host, keys)
+    push_equals(mut out, tight)
+    out.push_bytes(text)
+    insert_item(o, found, index, out)
+}
+
+/// Puts an entry at place `index` between the brackets.
+priv fn insert_item(o: Outline, found: Brackets, index: u64, text: [u8]) -> Patch {
+    if found.items.is_empty() { return insert_only(o, found, text) }
+    if index == 0 { insert_first(o, found, text) } else { insert_behind(o, found, index - 1, text) }
+}
+
+/// Puts the first entry between brackets, below the comments there.
+priv fn insert_only(o: Outline, found: Brackets, text: [u8]) -> Patch {
+    let b = o.b
+    let out = std.bytes.Bytes.new()
+    if !has_break(b, found.open, found.close) {
+        out.push_str(if found.table { " " } else { "" })
+        out.push_bytes(text)
+        out.push_str(if found.table { " " } else { "" })
+        return Patch { from: found.open, to: found.close, text: out }
+    }
+    // Where the last comment is and ends.
+    let note: Option<Span> = .None
+    let at = found.open
+    while at < found.close {
+        if b[at] == '#' { note = .Some(Span { start: at, end: line_stop(b, at) }) }
+        at = if b[at] == '#' { line_stop(b, at) } else { at + 1 }
+    }
+    out.push_str(o.newline)
+    let closing = indent_span(b, found.close)
+    let own_line = if note is .Some(last) { line_head(b, last.start) > found.open } else { false }
+    if own_line {
+        if note is .Some(last) { push_span(mut out, b, indent_span(b, last.start)) }
+    } else {
+        push_span(mut out, b, closing)
+        out.push_str("    ")
+    }
+    out.push_bytes(text)
+    out.push_byte(',')
+    if note is .Some(last) { return insertion(last.end, move out) }
+    out.push_str(o.newline)
+    push_span(mut out, b, closing)
+    Patch { from: found.open, to: found.close, text: out }
+}
+
+priv fn insert_first(o: Outline, found: Brackets, text: [u8]) -> Patch {
+    let b = o.b
+    let first = found.items[0]
+    let seam = seam_at(b, found, 0)
+    let out = std.bytes.Bytes.new()
+    if seam.item_breaks && !seam.comma_breaks && starts_line(b, found, first) {
+        // A line of its own, above the comments that lead to the old first one.
+        let lead = line_head(b, first.start)
+        while lead > found.open {
+            let before = line_head(b, lead - 1)
+            if before <= found.open || b[after_blanks(b, before)] != '#' { break }
+            lead = before
+        }
+        push_span(mut out, b, indent_span(b, first.start))
+        out.push_bytes(text)
+        out.push_byte(',')
+        out.push_str(o.newline)
+        return insertion(lead, move out)
+    }
+    out.push_bytes(text)
+    push_seam(mut out, o, seam)
+    insertion(first.start, move out)
+}
+
+priv fn insert_behind(o: Outline, found: Brackets, i: u64, text: [u8]) -> Patch {
+    let b = o.b
+    let item = found.items[i]
+    let seam = seam_at(b, found, i)
+    let out = std.bytes.Bytes.new()
+    let .Some(note) = comment_behind(b, item.end) else {
+        push_seam(mut out, o, seam)
+        out.push_bytes(text)
+        return insertion(item.end, move out)
+    }
+    if comma_between(b, item.end, note.start).is_some() {
+        push_line_start(mut out, o, found, item, seam)
+        out.push_bytes(text)
+        out.push_byte(',')
+        return insertion(note.end, move out)
+    }
+    if seam.comma_breaks {
+        out.push_str(o.newline)
+        push_span(mut out, b, seam.comma)
+        out.push_byte(',')
+        if seam.item_breaks { out.push_byte(' ') } else { push_span(mut out, b, seam.item) }
+        out.push_bytes(text)
+        return insertion(note.end, move out)
+    }
+    out.push_byte(',')
+    out.push_bytes(b[item.end..note.end])
+    push_line_start(mut out, o, found, item, seam)
+    out.push_bytes(text)
+    Patch { from: item.end, to: note.end, text: out }
+}
+
+/// Starts a line for an entry behind `item`.
+priv fn push_line_start(mut out: std.bytes.Bytes, o: Outline, found: Brackets, item: Item, seam: Seam) {
+    out.push_str(o.newline)
+    if seam.item_breaks {
+        push_span(mut out, o.b, seam.item)
+    } else if line_head(o.b, item.start) > found.open {
+        push_span(mut out, o.b, indent_span(o.b, item.start))
+    } else {
+        push_span(mut out, o.b, indent_span(o.b, found.open))
+        out.push_str("    ")
+    }
+}
+
+/// Takes every entry below `gone` away.
+priv fn drop_entries(o: Outline, host: u64, gone: u64) -> Vec<Patch> {
+    close_gaps(o, brackets_of(o.b, node_at(o, host), []), gone, .None)
+}
+
+/// Puts `name = text` in the place of the first entry below `gone` and takes the others away.
+priv fn replace_entries(o: Outline, host: u64, gone: u64, move name: std.bytes.Bytes, text: [u8]) -> Vec<Patch> {
+    let found = brackets_of(o.b, node_at(o, host), [])
+    let first: u64 = 0
+    while first + 1 < found.items.len() && !is_within(node_at(o, found.items[first].id), gone) { first += 1 }
+    let item = found.items[first]
+    push_equals(mut name, is_tight(o.b, node_at(o, item.id)))
+    name.push_bytes(text)
+    let patches = close_gaps(o, found, gone, .Some(first))
+    patches.push(Patch { from: item.start, to: item.end, text: move name })
+    patches
+}
+
+/// Closes the gaps that entries below `gone` leave. Entry `kept` gets another text, so it stays, but
+/// the comment on it goes.
+priv fn close_gaps(o: Outline, found: Brackets, gone: u64, kept: Option<u64>) -> Vec<Patch> {
+    let count = found.items.len()
+    let patches: Vec<Patch> = []
+    let first: u64 = 0
+    // Every round ends at an entry that stays, or at the closing bracket.
+    while first <= count {
+        let stop = first
+        while stop < count && kept != .Some(stop) && is_within(node_at(o, found.items[stop].id), gone) { stop += 1 }
+        let after_kept = first > 0 && kept == .Some(first - 1)
+        if stop > first || after_kept { patches.push(close_gap(o, found, first, stop, !after_kept)) }
+        first = stop + 1
+    }
+    patches
+}
+
+/// Closes the gap that the entries from `first` up to `stop` leave. `quiet` tells to keep the comment
+/// on the entry before them.
+priv fn close_gap(o: Outline, found: Brackets, first: u64, stop: u64, keep_comment: bool) -> Patch {
+    let b = o.b
+    let (left, right) = (first > 0, stop < found.items.len())
+    let from = if left { found.items[first - 1].end } else { found.open }
+    let to = if right { found.items[stop].start } else { found.close }
+    if first == stop { return Patch { from: from, to: to, text: without_comment(b, from, to) } }
+    let (notes, apart) = notes_between(b, found, first, stop, keep_comment)
+    let before = without_comment(b, from, found.items[first].start)
+    let after = without_comment(b, found.items[stop - 1].end, to)
+    if notes.is_empty() {
+        let text = if left && right { if breaks_in(after) > breaks_in(before) { after } else { before } }
+            else if left { after } else if right { before } else { std.bytes.Bytes.new() }
+        return Patch { from: from, to: to, text: text }
+    }
+    // Comments end their lines, so from here on everything has a line of its own.
+    let head = line_head(b, to)
+    let comma_first = left && right && std.bytes.eq(std.bytes.trim_ascii(b[head..to]), ",")
+    let needs_comma = left && !comma_first && (right || comma_between(b, found.items[stop - 1].end, to).is_some())
+    let out = std.bytes.Bytes.new()
+    for i in 0..notes.len() {
+        let note = notes[i]
+        if i == 0 && !has_break(b, from, note.span.start) && note.span.start < found.items[first].start {
+            // It stands on the line of the entry before, or of the opening bracket.
+            let comma = comma_between(b, from, note.span.start)
+            if needs_comma && comma.is_none() { out.push_byte(',') }
+            if !needs_comma && comma is .Some(at) {
+                out.push_bytes(b[from..at])
+                out.push_bytes(b[at + 1..note.span.start])
+            } else {
+                out.push_bytes(b[from..note.span.start])
+            }
+        } else {
+            if i == 0 && needs_comma { out.push_byte(',') }
+            out.push_str(o.newline)
+            if note.apart { out.push_str(o.newline) }
+            push_span(mut out, b, indent_span(b, note.span.start))
+        }
+        push_span(mut out, b, note.span)
+    }
+    out.push_str(o.newline)
+    if apart { out.push_str(o.newline) }
+    if comma_first {
+        out.push_bytes(b[head..to])
+    } else if right || after_blanks(b, head) == to {
+        push_span(mut out, b, indent_span(b, to))
+    } else {
+        push_span(mut out, b, indent_span(b, found.open))
+    }
+    Patch { from: from, to: to, text: out }
+}
+
+/// The bytes from the end of an entry on, without the comment on it.
+priv fn without_comment(b: [u8], from: u64, to: u64) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    let .Some(note) = comment_behind(b, from) else {
+        out.push_bytes(b[from..to])
+        return out
+    }
+    if note.start >= to {
+        out.push_bytes(b[from..to])
+        return out
+    }
+    let before = note.start
+    while before > from && b[before - 1] != ',' { before -= 1 }
+    out.push_bytes(b[from..before])
+    out.push_bytes(b[note.end..to])
+    out
+}
+
+priv fn breaks_in(b: [u8]) -> u64 {
+    let count: u64 = 0
+    for i in 0..b.len() { if b[i] == '\n' { count += 1 } }
+    count
+}
+
+/// The comments that stay in the gap, and whether an empty line follows the last of them. Those behind
+/// an entry that goes are left out.
+priv fn notes_between(b: [u8], found: Brackets, first: u64, stop: u64, keep_comment: bool) -> (Vec<Note>, bool) {
+    let notes: Vec<Note> = []
+    let at = if first > 0 { found.items[first - 1].end } else { found.open }
+    let apart = false
+    if !keep_comment { if comment_behind(b, at) is .Some(note) { at = note.end } }
+    for i in first..=stop {
+        let (more, blank) = notes_in(b, at, if i < found.items.len() { found.items[i].start } else { found.close })
+        for note in more {
+            notes.push(Note { span: note.span, apart: note.apart || apart })
+            apart = false
+        }
+        apart = apart || blank
+        if i < stop {
+            at = found.items[i].end
+            if comment_behind(b, at) is .Some(note) { at = note.end }
+        }
+    }
+    (notes, apart)
+}

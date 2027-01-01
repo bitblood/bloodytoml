@@ -1,0 +1,146 @@
+/// Reads, writes, changes and formats TOML 1.1 and 1.0.
+///
+/// - [[parse]] reads a text into a [[Doc]], and [[decode]] into a type of your own.
+/// - [[emit]] writes a [[Value]], and [[encode]] a type of your own.
+/// - [[Editor]] changes a text and keeps its comments, and [[format]] tidies one.
+namespace bloodytoml
+
+/// The version of TOML a text is read as.
+@derive(Copy, Eq, Show)
+pub enum Spec {
+    /// TOML 1.1.0 of December 2025. Every TOML 1.0 text is also a TOML 1.1 text.
+    V1_1
+    /// TOML 1.0.0 only: refuses what came with 1.1.
+    V1_0
+}
+
+/// How to read a text, and how much work a text may cause. A text over a limit is refused.
+@derive(Copy, Eq, Show)
+pub struct Options {
+    pub spec: Spec = .V1_1
+    /// Never more than 1 GiB, whatever is given here.
+    pub max_input_bytes: u64 = 268_435_456
+    /// How many arrays and tables may sit inside each other.
+    pub max_depth: u64 = 128
+    /// How many values, arrays and tables a text may hold.
+    pub max_nodes: u64 = 1_000_000
+    /// Pass a random number when the text comes from a stranger, who could otherwise choose keys
+    /// that take long to tell apart. Such a text is refused in any case, see [[ErrorKind]].
+    pub hash_seed: u64 = 0
+}
+
+/// Why a text was refused, and where.
+@sealed
+@derive(Eq)
+pub struct Error {
+    pub kind: ErrorKind
+    /// Full name of the key or element this is about, such as `server.ports[2]`. For something wrong
+    /// behind a value this is the name of that value. Empty when it is about none.
+    pub key: str
+    /// Counted from 1.
+    pub line: u64
+    /// Counted from 1, in characters.
+    pub column: u64
+    /// Counted from 0, in bytes.
+    pub offset: u64
+}
+
+/// What the reader wanted to see.
+@derive(Copy, Eq, Show)
+pub enum Expected {
+    Key
+    Equals
+    Value
+    /// Only blanks and a comment may follow a value or a header.
+    EndOfLine
+    /// `,` or `]`
+    CommaOrBracket
+    /// `,` or `}`
+    CommaOrBrace
+    /// `]` or `]]` after the name of a table
+    ClosingBracket
+}
+
+/// The rules a text can break.
+@derive(Eq, Show)
+pub enum ErrorKind {
+    NotUtf8
+    /// A control character other than a tab, or a carriage return without a line feed.
+    ControlCharacter
+    Expected { what: Expected }
+    UnclosedString
+    UnclosedArray
+    UnclosedTable
+    BadEscape
+    BadNumber
+    /// The number does not fit a signed 64-bit integer.
+    NumberTooLarge
+    /// Not one of the four forms, or no such day or time.
+    BadDateTime
+    /// Allowed since TOML 1.1, but the text was read as 1.0.
+    NeedsNewerSpec
+    /// The key was already given on this line.
+    DuplicateKey { line: u64 }
+    /// The table was already written on this line, or can no longer be added to.
+    TableTwice { line: u64 }
+    /// The name leads through something that is not a table, given on this line.
+    NotATable { line: u64 }
+    InputTooLarge { max: u64 }
+    TooDeep { max: u64 }
+    TooManyNodes { max: u64 }
+    /// Far more keys look alike than chance allows. Read it again with another `hash_seed`.
+    LookalikeKeys
+    /// A name with dots is not written right, see [[Node.find]].
+    BadName
+    /// A type of your own wants a key that is not there.
+    Missing { want: str }
+    /// A type of your own wants something else.
+    WrongType { want: str, got: str }
+}
+
+impl Show for Error {
+    fn show(e: Error, mut out: str) {
+        out.push("line ${e.line}, column ${e.column}: ")
+        if !e.key.is_empty() { out.push("`${e.key}`: ") }
+        out.push(e.kind.explain())
+    }
+}
+
+/// One sentence without a full stop.
+pub fn ErrorKind.explain(kind: ErrorKind) -> str {
+    match kind {
+        .NotUtf8 => "the text is not UTF-8"
+        .ControlCharacter => "a control character has to be written as an escape"
+        .Expected { what } => "expected ${what.name()}"
+        .UnclosedString => "the string is not closed"
+        .UnclosedArray => "the array is not closed"
+        .UnclosedTable => "the inline table is not closed"
+        .BadEscape => "there is no such escape"
+        .BadNumber => "this is not a number in TOML"
+        .NumberTooLarge => "the number does not fit 64 bits"
+        .BadDateTime => "there is no such date or time"
+        .NeedsNewerSpec => "this needs TOML 1.1, but the text is read as 1.0"
+        .DuplicateKey { line } => "the key is there twice, first on line ${line}"
+        .TableTwice { line } => "the table is already complete, see line ${line}"
+        .NotATable { line } => "this is not a table, see line ${line}"
+        .InputTooLarge { max } => "the text is larger than ${max} bytes"
+        .TooDeep { max } => "more than ${max} arrays and tables inside each other"
+        .TooManyNodes { max } => "more than ${max} values"
+        .LookalikeKeys => "the keys are chosen to be slow to read"
+        .BadName => "this is not a name such as `server.ports[2]`"
+        .Missing { want } => "missing, expected ${want}"
+        .WrongType { want, got } => "expected ${want}, found ${got}"
+    }
+}
+
+pub fn Expected.name(what: Expected) -> str {
+    match what {
+        .Key => "a key"
+        .Equals => "`=` after the key"
+        .Value => "a value"
+        .EndOfLine => "the end of the line"
+        .CommaOrBracket => "`,` or `]`"
+        .CommaOrBrace => "`,` or `}`"
+        .ClosingBracket => "the closing bracket of the header"
+    }
+}

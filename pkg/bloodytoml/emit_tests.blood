@@ -1,0 +1,371 @@
+namespace bloodytoml
+
+priv fn inline(value: Value) -> str {
+    let out = std.bytes.Bytes.new()
+    push_inline(mut out, value)
+    text_of(out)
+}
+
+test "a value on one line" {
+    let inner = Table.new()
+    let _ = inner.insert("a b", .Array([.Int(-1), .Bool(true), .Float(2.0)]))
+    let _ = inner.insert("s", .Str("a\"b\n"))
+    assert inline(.Table(inner)) == "{ \"a b\" = [-1, true, 2.0], s = \"a\\\"b\\n\" }"
+    assert inline(.Table(Table.new())) == "{}"
+    assert inline(.Float(-std.f64.INFINITY)) == "-inf"
+}
+
+/// Reads `text` and writes it again.
+priv fn again(text: str, options: EmitOptions = EmitOptions {}) -> str fails { Error } { emit(parse(text)?.to_table(), options) }
+
+/// Lines with a line break after each.
+priv fn lines(all: [str]) -> str {
+    let out = ""
+    for line in all { out.push("${line}\n") }
+    out
+}
+
+test "plain values stand before tables, and a blank line before each header" {
+    let text = lines([
+        "title = \"x\"",
+        "ports = [1, 2]",
+        "",
+        "[server]",
+        "host = \"a\"",
+        "",
+        "[server.limits]",
+        "cpu = 2",
+        "",
+        "[[task]]",
+        "name = \"one\"",
+        "",
+        "[[task]]",
+        "name = \"two\"",
+        "",
+        "[task.env]",
+        "A = \"1\"",
+        "",
+        "[[task.step]]",
+        "",
+        "[[task.step]]",
+        "run = true",
+    ])
+    assert again(text)? == text
+    assert emit(Table.new()) == ""
+}
+
+test "a table that holds only tables has no header, unless it is empty or an element" {
+    let table = parse("a = { b = { x = 1 } }\nc = {}\nd = { e = {} }\nf = [{ g = { y = 2 } }, {}]")?.to_table()
+    assert emit(table)
+        == lines(["[a.b]", "x = 1", "", "[c]", "", "[d.e]", "", "[[f]]", "", "[f.g]", "y = 2", "", "[[f]]"])
+}
+
+test "a table that comes before a plain value is written in its place" {
+    let table = parse("t = { x = 1, u = {} }\ne = {}\nmany = [{ a = 1 }, {}]\nn = 2\nlast = { z = 3 }")?.to_table()
+    let text = lines([
+        "t = { x = 1, u = {} }",
+        "e = {}",
+        "many = [{ a = 1 }, {}]",
+        "n = 2",
+        "",
+        "[last]",
+        "z = 3",
+    ])
+    assert emit(table) == text
+    assert parse(text, spec: .V1_0)?.to_table() == table
+    // Only tables that come before a value are written so: the same one level further in.
+    assert again("[s]\nt = { x = 1 }\nn = 2\nv = { y = 1 }")? == lines(["[s]", "t = { x = 1 }", "n = 2", "", "[s.v]", "y = 1"])
+}
+
+test "such a table takes one line for each key when one line is too short" {
+    let table = parse("a = { first = 'a long text', b = { c = 1, 'd e' = [1, 2] }, f = {} }\nn = 1")?.to_table()
+    let text = lines([
+        "a.first = \"a long text\"",
+        "a.b = { c = 1, \"d e\" = [1, 2] }",
+        "a.f = {}",
+        "n = 1",
+    ])
+    assert emit(table, width: 32) == text
+    assert parse(text, spec: .V1_0)?.to_table() == table
+    let narrow = lines([
+        "a.first = \"a long text\"",
+        "a.b.c = 1",
+        "a.b.\"d e\" = [",
+        "    1,",
+        "    2,",
+        "]",
+        "a.f = {}",
+        "n = 1",
+    ])
+    assert emit(table, width: 8) == narrow
+    assert parse(narrow, spec: .V1_0)?.to_table() == table
+}
+
+test "an array that does not fit takes one line for each element" {
+    let table = parse("a = [100, 200, 300]\nb = [[1, 2], [10, 20, 30], []]\nc = [{ x = [1, 2, 3, 4, 5] }, 1]")?.to_table()
+    assert emit(table, width: 19).starts_with("a = [100, 200, 300]\nb = [\n")
+    let text = lines([
+        "a = [",
+        "  100,",
+        "  200,",
+        "  300,",
+        "]",
+        "b = [",
+        "  [1, 2],",
+        "  [10, 20, 30],",
+        "  [],",
+        "]",
+        "c = [",
+        "  { x = [1, 2, 3, 4, 5] },",
+        "  1,",
+        "]",
+    ])
+    // The comma after an element counts, so 15 bytes are enough for `  [10, 20, 30],`.
+    assert emit(table, width: 15, indent: 2) == text
+    let deeper = lines(["b = [", "[1, 2],", "[", "10,", "20,", "30,", "],", "[],", "]"])
+    assert std.text.contains(emit(table, width: 12, indent: 0), deeper)
+    assert parse(text, spec: .V1_0)?.to_table() == table
+    // A string longer than the line does not make the array fit any better.
+    assert again("a = ['0123456789']", EmitOptions { width: 10 })? == "a = [\n    \"0123456789\",\n]\n"
+    assert again("a = []", EmitOptions { width: 0 })? == "a = []\n"
+}
+
+test "an array of tables and other values stays an array" {
+    let text = lines(["a = [{ x = 1 }, 2]", "b = [[{ x = 1 }]]", "c = []"])
+    assert again(text)? == text
+}
+
+test "keys are quoted when they have to be" {
+    let t = Table.new()
+    for key in ["", "a.b", "é", "a\"b", "\u{7F}\n", "-", "1", "a_B"] {
+        let inner = Table.new()
+        let _ = inner.insert(key.clone(), .Int(1))
+        let _ = t.insert(key.clone(), .Table(move inner))
+    }
+    let text = lines([
+        "[\"\"]",
+        "\"\" = 1",
+        "",
+        "[\"a.b\"]",
+        "\"a.b\" = 1",
+        "",
+        "[\"é\"]",
+        "\"é\" = 1",
+        "",
+        "[\"a\\\"b\"]",
+        "\"a\\\"b\" = 1",
+        "",
+        "[\"\\u007f\\n\"]",
+        "\"\\u007f\\n\" = 1",
+        "",
+        "[-]",
+        "- = 1",
+        "",
+        "[1]",
+        "1 = 1",
+        "",
+        "[a_B]",
+        "a_B = 1",
+    ])
+    assert emit(t) == text
+    assert parse(text, spec: .V1_0)?.to_table() == t
+}
+
+test "a number is written so that it reads back with the same bits" {
+    let floats: Vec<(f64, str)> = [
+        (0.0, "0.0"),
+        (-0.0, "-0.0"),
+        (1.0, "1.0"),
+        (0.1, "0.1"),
+        (-2.5, "-2.5"),
+        (std.f64.INFINITY, "inf"),
+        (-std.f64.INFINITY, "-inf"),
+        (std.f64.NAN, "nan"),
+        (-std.f64.NAN, "-nan"),
+        (5e-324, "5e-324"),
+        (1.7976931348623157e308, "1.7976931348623157e+308"),
+    ]
+    for i in 0..floats.len() {
+        let t = Table.new()
+        let _ = t.insert("f", .Float(floats[i].0))
+        assert emit(t) == "f = ${floats[i].1}\n"
+        assert parse(emit(t), spec: .V1_0)?.to_table() == t
+    }
+    assert again("a = 9223372036854775807\nb = -9223372036854775808\nc = 0xff")?
+        == "a = 9223372036854775807\nb = -9223372036854775808\nc = 255\n"
+}
+
+test "a date is written as TOML 1.0 knows it" {
+    assert again("a = 1979-05-27 07:32Z\nb = 07:32\nc = 1979-05-27t07:32:00.5-00:30\nd = 1979-05-27")?
+        == "a = 1979-05-27T07:32:00Z\nb = 07:32:00\nc = 1979-05-27T07:32:00.5-00:30\nd = 1979-05-27\n"
+}
+
+test "a string is written with the escapes of TOML 1.0" {
+    let t = Table.new()
+    let _ = t.insert("s", .Str("\u{0}\u{8}\t\n\u{C}\r\u{1B}\u{1F} \"\\/\u{7F}\u{80}é\u{10FFFF}"))
+    let text = "s = \"\\u0000\\b\\t\\n\\f\\r\\u001b\\u001f \\\"\\\\/\\u007f\u{80}é\u{10FFFF}\"\n"
+    assert emit(t) == text
+    assert parse(text, spec: .V1_0)?.to_table() == t
+}
+
+test "a text with line breaks is written over several lines when the caller wants it" {
+    let options = EmitOptions { multiline_strings: true }
+    let texts: Vec<(str, str)> = [
+        ("a\nb", "\"\"\"\na\nb\"\"\""),
+        ("\n", "\"\"\"\n\n\"\"\""),
+        ("a\tb\n", "\"\"\"\na\tb\n\"\"\""),
+        ("a\r\nb\\\u{1}\u{7F}", "\"\"\"\na\\r\nb\\\\\\u0001\\u007f\"\"\""),
+        // Three quotes in a row would end the text, and so would one at its end.
+        ("\n\"\"\"\"\"\"\" \"\"x\"", "\"\"\"\n\n\"\"\\\"\"\"\\\"\" \"\"x\\\"\"\"\""),
+        ("one line", "\"one line\""),
+    ]
+    for i in 0..texts.len() {
+        let t = Table.new()
+        let _ = t.insert("s", .Str(texts[i].0.clone()))
+        let text = emit(t, options)
+        assert text == "s = ${texts[i].1}\n"
+        assert parse(text, spec: .V1_0)?.to_table() == t
+    }
+    // An array with such a text has one line for each element. An inline table stays on its line.
+    let table = parse("a = ['x', \"1\\n2\"]\nb = [{ s = \"1\\n2\" }, 1]\nc = { s = \"1\\n2\" }\nd = 1")?.to_table()
+    let text = lines([
+        "a = [",
+        "    \"x\",",
+        "    \"\"\"",
+        "1",
+        "2\"\"\",",
+        "]",
+        "b = [{ s = \"1\\n2\" }, 1]",
+        "c = { s = \"1\\n2\" }",
+        "d = 1",
+    ])
+    assert emit(table, options) == text
+    assert parse(text, spec: .V1_0)?.to_table() == table
+}
+
+test "emit_into adds to what is there" {
+    let t = parse("[a]\nx = 1")?.to_table()
+    let out = std.bytes.Bytes.new()
+    out.push_str("# mine\n")
+    emit_into(t, mut out)
+    emit_into(t, mut out, indent: 1)
+    assert text_of(out) == "# mine\n[a]\nx = 1\n[a]\nx = 1\n"
+}
+
+test "a document and a node are written like their values" {
+    let doc = parse("# comment\nb.c = 0x10\n[a] # comment\nx = 'y'\nlist = [ 1,2 ]\n[a.t]\nz=1979-05-27 07:32\n[a.t.u]")?
+    assert doc.emit() == emit(doc.to_table())
+    assert doc.emit() == lines([
+        "[b]",
+        "c = 16",
+        "",
+        "[a]",
+        "x = \"y\"",
+        "list = [1, 2]",
+        "",
+        "[a.t]",
+        "z = 1979-05-27T07:32:00",
+        "",
+        "[a.t.u]",
+    ])
+    // A table is a document of its own, everything else stands as after `=`.
+    let .Some(a) = doc.root().get("a") else { fail std.NotFound {} }
+    assert a.emit() == lines(["x = \"y\"", "list = [1, 2]", "", "[t]", "z = 1979-05-27T07:32:00", "", "[t.u]"])
+    let .Some(list) = a.get("list") else { fail std.NotFound {} }
+    assert list.emit() == "[1, 2]" && list.emit(width: 5) == "[\n    1,\n    2,\n]"
+    let .Some(x) = a.get("x") else { fail std.NotFound {} }
+    let out = std.bytes.Bytes.new()
+    x.emit_into(mut out)
+    doc.emit_into(mut out, width: 0)
+    assert text_of(out).starts_with("\"y\"[b]\nc = 16\n")
+}
+
+test "a huge emit indent is capped to 100 without overflow" {
+    let table = parse("a = [[1, 2]]")?.to_table()
+    let text = emit(table, EmitOptions { width: 1, indent: std.u64.MAX })
+    assert text.lines()[1] == "${std.text.repeat(" ", 100)}["
+    assert text.lines()[2] == "${std.text.repeat(" ", 200)}1,"
+    assert parse(text, spec: .V1_0)?.to_table() == table
+}
+
+/// A table with `t` in it, `depth` times, and a plain value before each.
+priv fn tables_inside(depth: u64) -> Table {
+    let table = Table.new()
+    for i in 0..depth {
+        let around = Table.new()
+        let _ = around.insert("x", .Int(i.to_i64()))
+        let _ = around.insert("t", .Table(move table))
+        table = move around
+    }
+    table
+}
+
+test "neither long names nor depth make the text much longer than the values" {
+    let many = Table.new()
+    for i in 0u64..500 { let _ = many.insert("t${i}", .Table(tables_inside(1))) }
+    let long = Table.new()
+    let _ = long.insert(std.text.repeat("n", 5_000), .Table(move many))
+    let list = Value.Int(1)
+    for _ in 0u64..1_000 { list = .Array([move list, .Int(2)]) }
+    let lists = Table.new()
+    let _ = lists.insert("list", move list)
+    let cases: Vec<(Table, u64)> = [(move long, 5_000 + 500 * 40), (tables_inside(1_000), 1_000 * 50), (move lists, 1_000 * 10)]
+    for i in 0..cases.len() {
+        let text = emit(cases[i].0)
+        assert text.len() < cases[i].1
+        assert parse(text, spec: .V1_0, max_depth: 1_001)?.to_table() == cases[i].0
+    }
+}
+
+/// Steps the virtual machine takes to write a table with `count` keys, each with a table and an array that
+/// does not fit on a line.
+priv fn steps_to_write(count: u64) -> u64 {
+    let table = Table.new()
+    for i in 0..count {
+        let one = Table.new()
+        let _ = one.insert("list", .Array([.Array([.Int(100_000), .Int(200_000), .Int(300_000)]) for _ in 0u64..5]))
+        let _ = one.insert("more", .Table(tables_inside(2)))
+        let _ = table.insert("key ${i}", .Table(move one))
+    }
+    let before = std.perf.steps()
+    assert emit(table).len() > count
+    std.perf.steps() - before
+}
+
+@tag("vm")
+test "writing twice as many values takes twice the work" (_seed: u64, mut t: std.Tape) {
+    let count = 10 + t.pick(20)
+    assert steps_to_write(2 * count) < steps_to_write(count) * 9 / 4
+}
+
+priv fn options_from_tape(mut t: std.Tape) -> EmitOptions {
+    let widths: Vec<u64> = [0, 1, 10, 20, 40, 100, 1_000, std.u64.MAX]
+    EmitOptions { width: widths[t.pick(widths.len())], indent: t.pick(5), multiline_strings: t.bool() }
+}
+
+test "any table reads back as it was, with both versions of TOML" (seed: u64) {
+    let t = std.tape.fresh(seed)
+    let table = table_from_tape(mut t, 4)
+    let options = options_from_tape(mut t)
+    let text = emit(table, options)
+    for spec in [Spec.V1_0, Spec.V1_1] {
+        let doc = parse(text, spec: spec)?
+        assert doc.to_table() == table
+        assert doc.emit(options) == text
+    }
+    // Nobody wants blanks at the end of a line. A string over several lines may have some of its own.
+    if !options.multiline_strings { for line in text.lines() { assert !line.ends_with(" ") } }
+}
+
+test "any value reads back from one line" (seed: u64) {
+    let t = std.tape.fresh(seed)
+    let value = value_from_tape(mut t, 4)
+    let table = parse("v = ${value}", spec: .V1_0)?.to_table()
+    assert table.get("v") is .Some(same) && same == value
+    let doc = parse("v = ${value}")?
+    let .Some(node) = doc.root().get("v") else { fail std.NotFound {} }
+    // What a node writes after `=` is the same value again, however it is broken into lines.
+    let again = if node.is_table() { node.emit(options_from_tape(mut t)) } else { "v = ${node.emit(options_from_tape(mut t))}" }
+    let back = parse(again, spec: .V1_0)?.to_table()
+    if value is .Table { table: own } { assert back == own } else { assert back == table }
+}

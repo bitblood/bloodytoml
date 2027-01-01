@@ -1,0 +1,8 @@
+Package {
+    name: "bloodytoml_offline_consumer"
+    src: "."
+    caps: []
+    deps: [
+        Dep { name: "bloodytoml", source: .Path { path: "../../../bloodytoml" } }
+    ]
+}

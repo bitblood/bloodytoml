@@ -1,0 +1,125 @@
+namespace bloodytoml_testkit
+
+/// Spec- and options-bound test harness pairing `bloodytoml.Options`, `EmitOptions`,
+/// and `FormatOptions` so multi-assertion TOML tests avoid repeating setup.
+@derive(Eq, Show)
+pub struct Harness {
+    pub options: bloodytoml.Options
+    pub emit_options: bloodytoml.EmitOptions
+    pub format_options: bloodytoml.FormatOptions
+}
+
+/// Construct a `Harness` for `spec` (defaults to TOML 1.1) with default limits and options.
+pub fn harness(spec: bloodytoml.Spec = .V1_1) -> Harness {
+    Harness {
+        options: bloodytoml.Options { spec: spec },
+        emit_options: bloodytoml.EmitOptions {},
+        format_options: bloodytoml.FormatOptions { spec: spec },
+    }
+}
+
+/// Construct a `Harness` configured for strict TOML 1.0.
+pub fn harness_v1_0() -> Harness { harness(.V1_0) }
+
+/// Construct a `Harness` configured for TOML 1.1.
+pub fn harness_v1_1() -> Harness { harness(.V1_1) }
+
+/// Return a derived `Harness` with `options` applied to both parsing and formatting limits.
+pub fn Harness.with_options(h: Harness, options: bloodytoml.Options) -> Harness {
+    Harness {
+        options: options,
+        emit_options: h.emit_options,
+        format_options: bloodytoml.FormatOptions {
+            spec: options.spec,
+            max_input_bytes: options.max_input_bytes,
+            max_depth: options.max_depth,
+            max_nodes: options.max_nodes,
+            hash_seed: options.hash_seed,
+            ..h.format_options
+        },
+    }
+}
+
+/// Return a derived `Harness` with explicit resource limits for untrusted-input tests.
+pub fn Harness.with_limits(
+    h: Harness,
+    max_input_bytes: u64 = 268_435_456,
+    max_depth: u64 = 128,
+    max_nodes: u64 = 1_000_000,
+) -> Harness {
+    let opts = bloodytoml.Options {
+        max_input_bytes: max_input_bytes,
+        max_depth: max_depth,
+        max_nodes: max_nodes,
+        ..h.options
+    }
+    h.with_options(opts)
+}
+
+/// Return a derived `Harness` overriding only `max_input_bytes`.
+pub fn Harness.with_max_input_bytes(h: Harness, max_input_bytes: u64) -> Harness {
+    h.with_options(bloodytoml.Options { max_input_bytes: max_input_bytes, ..h.options })
+}
+
+/// Return a derived `Harness` overriding only `max_depth`.
+pub fn Harness.with_max_depth(h: Harness, max_depth: u64) -> Harness {
+    h.with_options(bloodytoml.Options { max_depth: max_depth, ..h.options })
+}
+
+/// Return a derived `Harness` overriding only `max_nodes`.
+pub fn Harness.with_max_nodes(h: Harness, max_nodes: u64) -> Harness {
+    h.with_options(bloodytoml.Options { max_nodes: max_nodes, ..h.options })
+}
+
+/// Return a derived `Harness` with a fixed `hash_seed` for reproducible table hashing tests.
+pub fn Harness.with_hash_seed(h: Harness, seed: u64) -> Harness {
+    let opts = bloodytoml.Options { hash_seed: seed, ..h.options }
+    h.with_options(opts)
+}
+
+/// Parse `bytes` using the harness's `options`.
+pub fn Harness.parse(h: Harness, bytes: [u8]) -> bloodytoml.Doc fails { bloodytoml.Error } {
+    bloodytoml.parse(bytes, h.options)?
+}
+
+/// Open an `Editor` on `text` using the harness's `options`.
+pub fn Harness.open_editor(h: Harness, text: str) -> bloodytoml.Editor fails { bloodytoml.Error } {
+    bloodytoml.Editor.open(text, h.options)?
+}
+
+/// Format `text` using the harness's `format_options`.
+pub fn Harness.format(h: Harness, text: str) -> str fails { bloodytoml.Error } {
+    bloodytoml.format(text, h.format_options)?
+}
+
+/// Emit `table` using the harness's `emit_options`.
+pub fn Harness.emit(h: Harness, table: bloodytoml.Table) -> str {
+    bloodytoml.emit(table, h.emit_options)
+}
+
+/// Format a concise single-line label for `spec`.
+priv fn spec_label(spec: bloodytoml.Spec) -> str {
+    match spec {
+        .V1_0 => "TOML 1.0"
+        .V1_1 => "TOML 1.1"
+    }
+}
+
+/// Fail the active test with `msg` if `res` is `.Err(msg)`; otherwise return `.Ok`.
+priv fn expect_ok<T: std.Clone>(move res: Result<T, str>) -> T needs { std.test.Asserts } {
+    match move res {
+        .Ok(v) => v
+        .Err(msg) => {
+            std.test.fail_msg(msg)
+            let empty: Vec<T> = []
+            empty[0].clone()
+        }
+    }
+}
+
+/// Fail the active test with `msg` if `res` is `.Err(msg)`.
+priv fn expect_unit(res: Result<(), str>) needs { std.test.Asserts } {
+    if res is .Err(msg) {
+        std.test.fail_msg(msg)
+    }
+}

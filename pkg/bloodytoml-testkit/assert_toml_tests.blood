@@ -1,0 +1,64 @@
+namespace bloodytoml_testkit
+
+@derive(std.Json, Eq, Show)
+priv struct SampleConfig {
+    pub host: str
+    pub port: u64
+    pub debug: bool
+    pub tags: Vec<str>
+}
+
+test "assert_parses and assert_same_table compare semantic tables" {
+    let h = harness_v1_1()
+    let doc = h.assert_parses("a = 1\nb = \"hi\"\n")
+    assert doc.root().need_i64("a")? == 1
+    h.assert_same_table("a = 1\nb = 2\n", "# comment\na = 1 # one\nb = 0x2\n")
+}
+
+test "assert_parse_error and assert_parse_error_at verify error kind and location" {
+    let h = harness_v1_0()
+    let err = h.assert_parse_error_at("a = 1\nb = \"unclosed\n", .UnclosedString, 2, 5)
+    assert_error_matches(err, .UnclosedString)
+    assert err.key == "b"
+
+    let e10 = h.assert_parse_error("t = { a = 1, }\n", .NeedsNewerSpec)
+    assert_error_matches(e10, .NeedsNewerSpec)
+}
+
+test "assert_emit_roundtrip and assert_format_stable verify output stability" {
+    let h = harness_v1_1()
+    let emitted = h.assert_emit_roundtrip(all_scalar_types())
+    assert emitted.contains("title = \"all types\"")
+
+    let formatted = h.assert_format_stable("  # header\n[a]\nx=1 # note\n")
+    assert formatted.contains("# header")
+    assert formatted.contains("x = 1 # note")
+}
+
+test "assert_typed_roundtrip encodes and decodes structs" {
+    let h = harness_v1_1()
+    let cfg = SampleConfig {
+        host: "127.0.0.1",
+        port: 9000,
+        debug: true,
+        tags: ["api", "v1"],
+    }
+    let toml = h.assert_typed_roundtrip(cfg)
+    assert toml.contains("host = \"127.0.0.1\"")
+}
+
+test "assert_json_roundtrip verifies JSON conversion on JSON-compatible documents" {
+    let doc = harness_v1_1().assert_parses(server_config())
+    let json = assert_json_roundtrip(doc)
+    assert json.contains("\"port\":8080")
+}
+
+test "assert_edit_error_matches checks edit error kinds" {
+    let editor = harness_v1_1().open_editor("a = 1\n")?
+    let res: Result<bool, bloodytoml.EditError> = try editor.remove("bad..path")
+    let .Err(err) = res else {
+        assert false
+        return
+    }
+    assert_edit_error_matches(err, .BadName)
+}

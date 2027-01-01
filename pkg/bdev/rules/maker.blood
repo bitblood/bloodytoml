@@ -1,0 +1,296 @@
+/// Writes a random text and notes what it must mean while writing, never by reading it.
+namespace bloodytoml_rules
+
+/// A text and what a reader has to find in it.
+priv struct Made {
+    priv spec: bloodytoml.Spec
+    priv text: str
+    priv tree: Vec<Item>
+    /// The first place that TOML 1.0 does not allow.
+    priv newer: Option<bloodytoml.Span>
+    /// With their `#` and without the line break.
+    priv comments: Vec<str>
+    /// Places where another line may be put in: the start of every line with a key or a header.
+    priv lines: Vec<u64>
+    /// The table that the last header opened. Another line at the end would write to it.
+    priv last_table: u64
+}
+
+/// What writes the text.
+priv struct Pen {
+    priv plan: Plan
+    priv made: Made
+    /// How much of what is allowed but not needed: 0 is a text as people write it, 3 is a lot.
+    priv noise: u64
+    /// Which line breaks: 0 is `\n`, 1 is `\r\n`, 2 is both.
+    priv breaks: u64
+    /// Whether the text so far ends in a line that must be ended first.
+    priv line_open: bool = false
+}
+
+/// Draws a text of up to about `size` values that `spec` allows.
+priv fn make(mut t: std.Tape, spec: bloodytoml.Spec, size: u64) -> Made {
+    let plan = draw_plan(mut t, size)
+    let root = Item {
+        kind: .Table,
+        style: .Header,
+        held: .Nothing,
+        key: .None,
+        parent: 0,
+        children: [],
+        span: bloodytoml.Span { start: 0, end: 0 },
+        key_span: .None,
+    }
+    let made = Made { spec: spec, text: "", tree: [root], newer: .None, comments: [], lines: [], last_table: 0 }
+    let p = Pen { plan: plan, made: made, noise: t.pick(4), breaks: std.num.min(t.pick(6), 3) % 3 }
+    if spec == .V1_1 && t.pick(12) == 0 {
+        p.made.text.push("\u{FEFF}")
+        let _ = note_newer(mut p, 0)
+    }
+    let tidy = t.pick(3) == 0
+    write_pairs(mut t, mut p, 0, tidy)
+    for table in draw_order(mut t, p.plan, 0, tidy) {
+        write_header(mut t, mut p, table)
+        write_pairs(mut t, mut p, table, tidy)
+    }
+    write_lines_between(mut t, mut p)
+    // The last line may end with a line break or with the text.
+    if p.line_open && t.pick(3) > 0 { write_break(mut t, mut p) }
+    p.made.clone()
+}
+
+priv fn write(mut p: Pen, text: str) { p.made.text.push(text) }
+
+priv fn write_break(mut t: std.Tape, mut p: Pen) {
+    let long = p.breaks == 1 || (p.breaks == 2 && t.bool())
+    write(mut p, if long { "\r\n" } else { "\n" })
+    p.line_open = false
+}
+
+/// Blanks where they are allowed but not needed.
+priv fn write_blanks(mut t: std.Tape, mut p: Pen) { if t.pick(4) < p.noise { write(mut p, blanks(mut t)) } }
+
+/// One blank as most people write it, or none, or many.
+priv fn write_blank(mut t: std.Tape, mut p: Pen) { if t.pick(4) < p.noise { write(mut p, blanks(mut t)) } else { write(mut p, " ") } }
+
+priv fn write_comment(mut t: std.Tape, mut p: Pen) {
+    let comment = draw_comment(mut t)
+    write(mut p, comment)
+    p.made.comments.push(comment)
+}
+
+/// Ends the line before, adds empty lines and comments, and notes where the next line starts.
+priv fn start_line(mut t: std.Tape, mut p: Pen) {
+    write_lines_between(mut t, mut p)
+    if p.line_open { write_break(mut t, mut p) }
+    p.made.lines.push(p.made.text.len())
+    write_blanks(mut t, mut p)
+    p.line_open = true
+}
+
+priv fn write_lines_between(mut t: std.Tape, mut p: Pen) {
+    while t.pick(8) < p.noise + 1 && t.bool() {
+        if p.line_open { write_break(mut t, mut p) }
+        write_blanks(mut t, mut p)
+        if t.bool() { write_comment(mut t, mut p) }
+        p.line_open = true
+    }
+}
+
+/// What may follow a value or a header on its line.
+priv fn finish_line(mut t: std.Tape, mut p: Pen) {
+    write_blanks(mut t, mut p)
+    if t.pick(12) <= p.noise { write_comment(mut t, mut p) }
+}
+
+/// Notes a value, an array or a table when the text names it for the first time. Answers its number.
+priv fn note(mut p: Pen, id: u64, key: bloodytoml.Span) -> u64 {
+    if p.plan.twigs[id].item > 0 { return p.plan.twigs[id].item }
+    let number = p.made.tree.len()
+    let up = p.plan.twigs[id].parent
+    let parent = p.plan.twigs[up].item
+    let named = !p.plan.twigs[up].array
+    let array = p.plan.twigs[id].array
+    p.made.tree.push(Item {
+        kind: if array { .Array } else { .Table },
+        style: match p.plan.twigs[id].shape {
+            .Plain => .Plain
+            .Inline => .Inline
+            .Header | .List => .Header
+            .Implicit => .Implicit
+            .Dotted => .Dotted
+        },
+        held: .Nothing,
+        key: if named { .Some(p.plan.twigs[id].key.clone()) } else { .None },
+        parent: parent,
+        children: [],
+        span: key,
+        key_span: if named { .Some(key) } else { .None },
+    })
+    p.made.tree[parent].children.push(number)
+    p.plan.twigs[id].item = number
+    number
+}
+
+/// Notes the first place that needs TOML 1.1. Answers whether this was the first.
+priv fn note_newer(mut p: Pen, start: u64) -> bool {
+    if p.made.newer.is_some() { return false }
+    p.made.newer = .Some(bloodytoml.Span { start: start, end: p.made.text.len() })
+    true
+}
+
+/// Writes the parts of a name with dots between them and notes each of them.
+priv fn write_name(mut t: std.Tape, mut p: Pen, parts: Vec<u64>) {
+    for i in 0..parts.len() {
+        if i > 0 {
+            write_blanks(mut t, mut p)
+            write(mut p, ".")
+            write_blanks(mut t, mut p)
+        }
+        let start = p.made.text.len()
+        let part = spell_key(mut t, p.plan.twigs[parts[i]].key, p.made.spec)
+        write(mut p, part.text)
+        if part.newer { let _ = note_newer(mut p, start) }
+        let _ = note(mut p, parts[i], bloodytoml.Span { start: start, end: p.made.text.len() })
+    }
+}
+
+/// Writes `[a.b]`, or `[[a.b]]` for an element of an array.
+priv fn write_header(mut t: std.Tape, mut p: Pen, id: u64) {
+    start_line(mut t, mut p)
+    let list = p.plan.twigs[id].parent
+    let element = p.plan.twigs[list].shape == .List
+    let named = if element { list } else { id }
+    let start = p.made.text.len()
+    write(mut p, if element { "[[" } else { "[" })
+    write_blanks(mut t, mut p)
+    write_name(mut t, mut p, name_parts(p.plan, 0, named))
+    write_blanks(mut t, mut p)
+    write(mut p, if element { "]]" } else { "]" })
+    let span = bloodytoml.Span { start: start, end: p.made.text.len() }
+    if element {
+        // The array is the first of these headers.
+        let first = p.plan.twigs[list].children[0] == id
+        if first { p.made.tree[p.plan.twigs[list].item].span = span }
+        let _ = note(mut p, id, span)
+    }
+    let number = p.plan.twigs[id].item
+    p.made.tree[number].span = span
+    p.made.last_table = number
+    finish_line(mut t, mut p)
+}
+
+priv fn write_pairs(mut t: std.Tape, mut p: Pen, table: u64, tidy: bool) {
+    for pair in draw_pairs(mut t, p.plan, table, tidy) {
+        start_line(mut t, mut p)
+        write_pair(mut t, mut p, table, pair)
+        finish_line(mut t, mut p)
+    }
+}
+
+priv fn write_pair(mut t: std.Tape, mut p: Pen, table: u64, id: u64) {
+    let parts = name_parts(p.plan, table, id)
+    write_name(mut t, mut p, parts)
+    write_blank(mut t, mut p)
+    write(mut p, "=")
+    write_blank(mut t, mut p)
+    write_value(mut t, mut p, id)
+}
+
+/// Writes the value of `id`. An element of an array is noted here, everything else has its number.
+priv fn write_value(mut t: std.Tape, mut p: Pen, id: u64) {
+    let start = p.made.text.len()
+    let number = note(mut p, id, bloodytoml.Span { start: start, end: start })
+    if p.plan.twigs[id].shape == .Plain {
+        let value = spell_value(mut t, p.made.spec)
+        write(mut p, value.written)
+        if value.newer { let _ = note_newer(mut p, start) }
+        p.made.tree[number].kind = kind_of(value.held)
+        p.made.tree[number].style = value.style
+        p.made.tree[number].held = value.held.clone()
+    } else if p.plan.twigs[id].array {
+        write_array(mut t, mut p, id)
+    } else {
+        write_inline_table(mut t, mut p, id)
+    }
+    p.made.tree[number].span = bloodytoml.Span { start: start, end: p.made.text.len() }
+}
+
+priv fn spell_value(mut t: std.Tape, spec: bloodytoml.Spec) -> Spelled {
+    match t.pick(9) {
+        0 | 1 => draw_whole(mut t)
+        2 | 3 => draw_real(mut t)
+        4 => {
+            let yes = t.bool()
+            Spelled { held: .Truth(yes), written: if yes { "true" } else { "false" } }
+        }
+        5 => draw_moment(mut t, spec)
+        _ => spell_text(mut t, draw_chars(mut t), spec)
+    }
+}
+
+priv fn kind_of(held: Held) -> bloodytoml.Kind {
+    match held {
+        .Text(_) => .Str
+        .Whole(_) => .Int
+        .Real(_) => .Float
+        .Truth(_) => .Bool
+        .Time(_) => .DateTime
+        .Nothing => .Table
+    }
+}
+
+/// Blanks, and sometimes comments and line breaks. Answers whether there was a line break.
+priv fn write_gap(mut t: std.Tape, mut p: Pen, lines: bool) -> bool {
+    let broke = false
+    write_blanks(mut t, mut p)
+    while lines && t.pick(10) < p.noise + 1 {
+        if t.pick(3) == 0 { write_comment(mut t, mut p) }
+        write_break(mut t, mut p)
+        p.line_open = true
+        write_blanks(mut t, mut p)
+        broke = true
+    }
+    broke
+}
+
+priv fn write_array(mut t: std.Tape, mut p: Pen, id: u64) {
+    write(mut p, "[")
+    let _ = write_gap(mut t, mut p, true)
+    let count = p.plan.twigs[id].children.len()
+    for i in 0..count {
+        write_value(mut t, mut p, p.plan.twigs[id].children[i])
+        let _ = write_gap(mut t, mut p, true)
+        // The last comma is allowed but not needed.
+        if i + 1 < count || t.pick(4) == 0 {
+            write(mut p, ",")
+            let _ = write_gap(mut t, mut p, true)
+        }
+    }
+    write(mut p, "]")
+}
+
+/// Line breaks, comments and a last comma are allowed in here since TOML 1.1.
+priv fn write_inline_table(mut t: std.Tape, mut p: Pen, id: u64) {
+    write(mut p, "{")
+    write_table_gap(mut t, mut p)
+    let pairs = draw_pairs(mut t, p.plan, id, p.noise == 0)
+    for i in 0..pairs.len() {
+        write_pair(mut t, mut p, id, pairs[i])
+        write_table_gap(mut t, mut p)
+        let last = i + 1 == pairs.len()
+        if last && (p.made.spec == .V1_0 || t.pick(4) > 0) { break }
+        let comma = p.made.text.len()
+        write(mut p, ",")
+        let first = last && note_newer(mut p, comma)
+        write_table_gap(mut t, mut p)
+        // Up to the brace that follows.
+        if first { p.made.newer = .Some(bloodytoml.Span { start: comma, end: p.made.text.len() + 1 }) }
+    }
+    write(mut p, "}")
+}
+
+priv fn write_table_gap(mut t: std.Tape, mut p: Pen) {
+    let start = p.made.text.len()
+    if write_gap(mut t, mut p, p.made.spec == .V1_1) { let _ = note_newer(mut p, start) }
+}

@@ -1,0 +1,7 @@
+namespace bloodytoml_testkit_consumer
+
+/// Production helper depending only on `bloodytoml` (never on `bloodytoml_testkit`).
+pub fn read_server_port(toml_text: str) -> u64 fails { bloodytoml.Error } {
+    let doc = bloodytoml.parse(toml_text)?
+    doc.root().need_u64("server.port")?
+}

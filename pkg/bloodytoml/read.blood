@@ -1,0 +1,210 @@
+/// Taking values out of a text, with an error that says what is wrong and where.
+namespace bloodytoml
+
+/// The node at the end of a name such as `server.ports[2]`, see [[Node.find]].
+///
+/// Fails with an [[Error]] that points into the text. [[ErrorKind]] `Missing`: it is not there.
+/// `WrongType`: the name leads through something that is no table or no array.
+pub fn Node.need(n: Node, name: str) -> Node from { n } fails { Error } {
+    let .Some(node) = opt_node(n, name)? else { fail missing(n, name, "a value") }
+    node
+}
+
+/// A string. Fails when it is missing or something else, see [[Node.need]].
+pub fn Node.need_str(n: Node, name: str) -> str fails { Error } {
+    let .Some(text) = n.opt_str(name)? else { fail missing(n, name, "a string") }
+    text
+}
+
+/// Fails when it is missing or something else, see [[Node.need]].
+pub fn Node.need_bool(n: Node, name: str) -> bool fails { Error } {
+    let .Some(yes) = n.opt_bool(name)? else { fail missing(n, name, "a boolean") }
+    yes
+}
+
+/// An integer. Fails when it is missing or something else, see [[Node.need]].
+pub fn Node.need_i64(n: Node, name: str) -> i64 fails { Error } {
+    let .Some(number) = n.opt_i64(name)? else { fail missing(n, name, "an integer") }
+    number
+}
+
+/// An integer that is not negative. Fails when it is missing or something else, see [[Node.need]].
+pub fn Node.need_u64(n: Node, name: str) -> u64 fails { Error } {
+    let .Some(number) = n.opt_u64(name)? else { fail missing(n, name, "an integer") }
+    number
+}
+
+/// A float, or an integer that a float can hold exactly. Fails when it is missing or something else, see
+/// [[Node.need]].
+pub fn Node.need_f64(n: Node, name: str) -> f64 fails { Error } {
+    let .Some(number) = n.opt_f64(name)? else { fail missing(n, name, "a number") }
+    number
+}
+
+/// A date, a time or both. Fails when it is missing or something else, see [[Node.need]].
+pub fn Node.need_datetime(n: Node, name: str) -> DateTime fails { Error } {
+    let .Some(moment) = n.opt_datetime(name)? else { fail missing(n, name, "a date or time") }
+    moment
+}
+
+/// Fails when it is missing or something else, see [[Node.need]].
+pub fn Node.need_array(n: Node, name: str) -> Node from { n } fails { Error } {
+    let .Some(node) = n.opt_array(name)? else { fail missing(n, name, "an array") }
+    node
+}
+
+/// Fails when it is missing or something else, see [[Node.need]].
+pub fn Node.need_table(n: Node, name: str) -> Node from { n } fails { Error } {
+    let .Some(node) = n.opt_table(name)? else { fail missing(n, name, "a table") }
+    node
+}
+
+/// A string, or nothing when it is missing. Fails when it is something else, see [[Node.need]].
+pub fn Node.opt_str(n: Node, name: str) -> Option<str> fails { Error } {
+    let .Some(node) = opt_node(n, name)? else { return .None }
+    let .Some(text) = node.as_str() else { fail wrong_kind(node, "a string") }
+    .Some(text)
+}
+
+/// Nothing when it is missing. Fails when it is something else, see [[Node.need]].
+pub fn Node.opt_bool(n: Node, name: str) -> Option<bool> fails { Error } {
+    let .Some(node) = opt_node(n, name)? else { return .None }
+    let .Some(yes) = node.as_bool() else { fail wrong_kind(node, "a boolean") }
+    .Some(yes)
+}
+
+/// An integer, or nothing when it is missing. Fails when it is something else, see [[Node.need]].
+pub fn Node.opt_i64(n: Node, name: str) -> Option<i64> fails { Error } {
+    let .Some(node) = opt_node(n, name)? else { return .None }
+    let .Some(number) = node.as_i64() else { fail wrong_kind(node, "an integer") }
+    .Some(number)
+}
+
+/// An integer that is not negative, or nothing when it is missing. Fails when it is something else, see
+/// [[Node.need]].
+pub fn Node.opt_u64(n: Node, name: str) -> Option<u64> fails { Error } {
+    let .Some(node) = opt_node(n, name)? else { return .None }
+    let .Some(number) = node.as_u64() else {
+        if node.is_int() { fail wrong_value(node, "an integer that is not negative") }
+        fail wrong_kind(node, "an integer")
+    }
+    .Some(number)
+}
+
+/// A float or an integer that a float can hold exactly, or nothing when it is missing. Fails when it is
+/// something else, see [[Node.need]].
+pub fn Node.opt_f64(n: Node, name: str) -> Option<f64> fails { Error } {
+    let .Some(node) = opt_node(n, name)? else { return .None }
+    let .Some(number) = node.as_f64() else {
+        if node.is_int() { fail wrong_value(node, "a number a float can hold") }
+        fail wrong_kind(node, "a number")
+    }
+    .Some(number)
+}
+
+/// A date, a time or both, or nothing when it is missing. Fails when it is something else, see
+/// [[Node.need]].
+pub fn Node.opt_datetime(n: Node, name: str) -> Option<DateTime> fails { Error } {
+    let .Some(node) = opt_node(n, name)? else { return .None }
+    let .Some(moment) = node.as_datetime() else { fail wrong_kind(node, "a date or time") }
+    .Some(moment)
+}
+
+/// Nothing when it is missing. Fails when it is something else, see [[Node.need]].
+pub fn Node.opt_array(n: Node, name: str) -> Option<Node> from { n } fails { Error } {
+    let .Some(node) = opt_node(n, name)? else { return .None }
+    if !node.is_array() { fail wrong_kind(node, "an array") }
+    .Some(node)
+}
+
+/// Nothing when it is missing. Fails when it is something else, see [[Node.need]].
+pub fn Node.opt_table(n: Node, name: str) -> Option<Node> from { n } fails { Error } {
+    let .Some(node) = opt_node(n, name)? else { return .None }
+    if !node.is_table() { fail wrong_kind(node, "a table") }
+    .Some(node)
+}
+
+/// A string, or `fallback` when it is missing. Fails when it is something else, see [[Node.need]].
+pub fn Node.str_or(n: Node, name: str, fallback: str) -> str fails { Error } { n.opt_str(name)? ?? fallback.clone() }
+
+/// `fallback` when it is missing. Fails when it is something else, see [[Node.need]].
+pub fn Node.bool_or(n: Node, name: str, fallback: bool) -> bool fails { Error } { n.opt_bool(name)? ?? fallback }
+
+/// An integer, or `fallback` when it is missing. Fails when it is something else, see [[Node.need]].
+pub fn Node.i64_or(n: Node, name: str, fallback: i64) -> i64 fails { Error } { n.opt_i64(name)? ?? fallback }
+
+/// An integer that is not negative, or `fallback` when it is missing. Fails when it is something else, see
+/// [[Node.need]].
+pub fn Node.u64_or(n: Node, name: str, fallback: u64) -> u64 fails { Error } { n.opt_u64(name)? ?? fallback }
+
+/// A float or an integer that a float can hold exactly, or `fallback` when it is missing. Fails when it is
+/// something else, see [[Node.need]].
+pub fn Node.f64_or(n: Node, name: str, fallback: f64) -> f64 fails { Error } { n.opt_f64(name)? ?? fallback }
+
+/// The node at the end of a name, or nothing when a part of the name is missing.
+priv fn opt_node(n: Node, name: str) -> Option<Node> from { n } fails { Error } {
+    if n.find(name)? is .Some(node) { return .Some(node) }
+    let steps = steps_of(name) catch { BadName { .. } => return .None }
+    let (last, taken) = last_on_the_way(n, steps)
+    match steps[taken] {
+        .Key { .. } => if !last.is_table() { fail wrong_kind(last, "a table") }
+        .Index { .. } => if !last.is_array() { fail wrong_kind(last, "an array") }
+    }
+    .None
+}
+
+/// The last node there is on the way a name leads, and how many of its steps lead there. For a name whose
+/// end is missing.
+priv fn last_on_the_way(n: Node, steps: Vec<Step>) -> (Node, u64) from { n } {
+    let at = n
+    for i in 0..steps.len() - 1 {
+        let .Some(next) = step_from(at.store, at.src, at.id, steps[i]) else { return (at, i) }
+        at = Node { store: n.store, src: n.src, id: next }
+    }
+    (at, steps.len() - 1)
+}
+
+/// The error for a name whose end is missing, at the table or array it should be in.
+priv fn missing(n: Node, name: str, want: str) -> Error {
+    let steps = steps_of(name) catch { BadName { at } => return name_error(name, at) }
+    let (last, taken) = last_on_the_way(n, steps)
+    let key = last.path()
+    for i in taken..steps.len() {
+        match steps[i] {
+            .Key { name: part } => {
+                if !key.is_empty() { key.push(".") }
+                key.push(quote_key(part))
+            }
+            .Index { index } => key.push("[${index}]")
+        }
+    }
+    error_near(last, .Missing(want.clone()), move key)
+}
+
+/// The error for a value of another kind.
+priv fn wrong_kind(n: Node, want: str) -> Error {
+    error_near(n, .WrongType { want: want.clone(), got: kind_in_words(n.kind()) }, n.path())
+}
+
+/// The error for a value of the right kind that still does not fit.
+priv fn wrong_value(n: Node, want: str) -> Error {
+    error_near(n, .WrongType { want: want.clone(), got: text_of(n.raw()) }, n.path())
+}
+
+/// An error about `key`, at the place of `n`.
+priv fn error_near(n: Node, move kind: ErrorKind, move key: str) -> Error {
+    let place = n.place()
+    Error { kind: move kind, key: move key, line: place.line, column: place.column, offset: n.span().start }
+}
+
+priv fn kind_in_words(kind: Kind) -> str {
+    match kind {
+        .Str => "a string"
+        .Int => "an integer"
+        .Float => "a float"
+        .Bool => "a boolean"
+        .DateTime => "a date or time"
+        .Array => "an array"
+        .Table => "a table"
+    }
+}

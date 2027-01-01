@@ -1,0 +1,112 @@
+namespace bloodytoml
+
+/// The value of `k`, or why the text was refused and where.
+priv fn value_of(text: str) -> str {
+    match (try parse(text)) {
+        .Err(e) => "${e.kind} at ${e.offset}"
+        .Ok(doc) => if doc.root().get("k") is .Some(n) { n.as_str() ?? "not a string" } else { "no k" }
+    }
+}
+
+test "an escape that no version knows is wrong in every version" {
+    for text in ["\\xZZ", "\\x4", "\\x"] {
+        for spec in [Spec.V1_0, Spec.V1_1] {
+            assert (try parse("k = \"${text}\"", spec: spec)) is .Err(Error { kind: .BadEscape, offset: 5, .. })
+        }
+    }
+    assert (try parse("k = \"\\x41\"", spec: .V1_0)) is .Err(Error { kind: .NeedsNewerSpec, offset: 5, .. })
+}
+
+test "escapes" {
+    assert value_of("k = \"\\b\\t\\n\\f\\r\\e\\\"\\\\\"") == "\u{8}\t\n\u{c}\r\u{1b}\"\\"
+    assert value_of("k = \"\\x00\\x7f\\xE9\\u00e9\\u2603\\U0001F600\"") == "\u{0}\u{7f}éé☃😀"
+    assert value_of("k = \"\\uD7FF\\uE000\\U0010FFFF\\u07ff\\u0800\\uffff\"") == "\u{d7ff}\u{e000}\u{10ffff}\u{7ff}\u{800}\u{ffff}"
+    assert value_of("k = \"a\\\\\\\"\"") == "a\\\""
+    assert value_of("k = '\\n\\'") == "\\n\\"
+    for text in ["\\ ", "\\a", "\\N", "\\X41", "\\x4g", "\\u123", "\\u12g4", "\\U0000004", "\\U00110000", "\\UFFFFFFFF", "\\ud800", "\\udfff", "\\'"] {
+        assert value_of("k = \"${text}\"") == "ErrorKind.BadEscape at 5"
+    }
+    assert value_of("k = \"\\\"") == "ErrorKind.UnclosedString at 4"
+}
+
+test "strings of several lines" {
+    assert value_of("k = \"\"\"\"\"\"") == ""
+    assert value_of("k = \"\"\"\"\"\"\"") == "\""
+    assert value_of("k = \"\"\"\"\"\"\"\"") == "\"\""
+    assert value_of("k = \"\"\"\"\"\"\"\"\"") == "ErrorKind.Expected { what: Expected.EndOfLine } at 12"
+    assert value_of("k = ''''''''") == "''"
+    assert value_of("k = \"\"\"a\"\"b\"\"\"") == "a\"\"b"
+    assert value_of("k = \"\"\"\n\na\r\nb\"\"\"") == "\na\r\nb"
+    assert value_of("k = \"\"\"\r\n\r\na\"\"\"") == "\r\na"
+    assert value_of("k = '''\r\n\r\na'''") == "\r\na"
+    assert value_of("k = '''\\\na'''") == "\\\na"
+    assert value_of("k = \"\"\"\\\"\"\"\"") == "\""
+    assert value_of("k = \"\"\"a\\\"\"\"\"\"") == "a\"\""
+    assert value_of("k = \"\"\"\\n\\\\\"\"\"") == "\n\\"
+}
+
+test "a backslash at the end of a line joins the lines" {
+    assert value_of("k = \"\"\"a \\\n   \n\t b\"\"\"") == "a b"
+    assert value_of("k = \"\"\"a \\  \t\n b\"\"\"") == "a b"
+    assert value_of("k = \"\"\"a\\\r\n\r\n b\"\"\"") == "ab"
+    assert value_of("k = \"\"\"\\\n  \"\"\"") == ""
+    assert value_of("k = \"\"\"a\\\\\n b\"\"\"") == "a\\\n b"
+    assert value_of("k = \"\"\"a\\ b\"\"\"") == "ErrorKind.BadEscape at 8"
+    assert value_of("k = \"\"\"a\\\n\r b\"\"\"") == "ErrorKind.ControlCharacter at 10"
+    assert value_of("k = \"\"\"a\\\n") == "ErrorKind.UnclosedString at 4"
+    assert value_of("k = \"a\\\n b\"") == "ErrorKind.BadEscape at 6"
+}
+
+/// Puts one part after `at` of `length` letters. Scanning goes by many bytes at once, so what matters
+/// is every place of the part within such a step and near the end of the text.
+priv fn letters_with(length: u64, at: u64, part: str) -> str {
+    "${std.text.repeat("x", at)}${part}${std.text.repeat("x", length - at)}"
+}
+
+test "what ends or breaks a string is seen at every place" {
+    for length in 0..72u64 {
+        for at in 0..length + 1 {
+            for tail in ["", "\n# a line behind it that is longer than any step of the scanner, so all of them run\n"] {
+                let place = at + 5
+                assert value_of("k = \"${letters_with(length, at, "\\t")}\"${tail}") == letters_with(length, at, "\t")
+                assert value_of("k = \"${letters_with(length, at, "é'")}\"${tail}") == letters_with(length, at, "é'")
+                assert value_of("k = '${letters_with(length, at, "\"\t\\")}'${tail}") == letters_with(length, at, "\"\t\\")
+                assert value_of("k = \"${letters_with(length, at, "\u{1f}")}\"${tail}") == "ErrorKind.ControlCharacter at ${place}"
+                assert value_of("k = \"${letters_with(length, at, "\u{7f}")}\"${tail}") == "ErrorKind.ControlCharacter at ${place}"
+                assert value_of("k = '${letters_with(length, at, "\u{0}")}'${tail}") == "ErrorKind.ControlCharacter at ${place}"
+                assert value_of("k = '${letters_with(length, at, "\n")}'${tail}") == "ErrorKind.UnclosedString at 4"
+                assert value_of("k = \"${letters_with(length, at, "\r\n")}\"${tail}") == "ErrorKind.UnclosedString at 4"
+                assert value_of("k = \"${letters_with(length, at, "\r")}\"${tail}") == "ErrorKind.ControlCharacter at ${place}"
+            }
+        }
+    }
+}
+
+test "what ends or breaks a string of several lines is seen at every place" {
+    let threes = ["\"\"\"", "'''"]
+    for length in 0..72u64 {
+        for at in 0..length + 1 {
+            for three in threes {
+                let quote = three[0..1]
+                let place = at + 7
+                assert value_of("k = ${three}${letters_with(length, at, "\r\n")}${three}\n") == (if at == 0 { std.text.repeat("x", length) } else { letters_with(length, at, "\r\n") })
+                assert value_of("k = ${three}x${letters_with(length, at, "\n")}${three}") == "x${letters_with(length, at, "\n")}"
+                assert value_of("k = ${three}x${letters_with(length, at, "${quote}${quote}")}${three}") == "x${letters_with(length, at, "${quote}${quote}")}"
+                assert value_of("k = ${three}${letters_with(length, at, "\r")}${three}") == "ErrorKind.ControlCharacter at ${place}"
+                assert value_of("k = ${three}${letters_with(length, at, "\u{b}")}${three}") == "ErrorKind.ControlCharacter at ${place}"
+            }
+            assert value_of("k = \"\"\"${letters_with(length, at, "\\\n \n")}\"\"\"") == std.text.repeat("x", length)
+        }
+    }
+}
+
+test "a comment ends at its line break and holds no control character" {
+    for length in 0..72u64 {
+        assert value_of("#${std.text.repeat("x", length)}\nk = 'v' #${std.text.repeat("é", length)}\r\n") == "v"
+        for at in 0..length + 1 {
+            assert value_of("#${letters_with(length, at, "\t")}\nk = 'v'") == "v"
+            assert value_of("#${letters_with(length, at, "\u{7f}")}\nk = 'v'") == "ErrorKind.ControlCharacter at ${at + 1}"
+            assert value_of("#${letters_with(length, at, "\r")}\nk = 'v'") == (if at == length { "v" } else { "ErrorKind.ControlCharacter at ${at + 1}" })
+        }
+    }
+}

@@ -1,0 +1,12 @@
+/// `bloodytoml_testkit`: pure offline testkit for `bloodytoml` (`caps: []`).
+/// Provides reusable TOML 1.0/1.1 fixtures, a spec-bound `Harness`, diagnostic-rich
+/// assertions for parsing, errors, editing, formatting, emission, and JSON conversion,
+/// and uniform contract verification helpers.
+Package {
+    name: "bloodytoml_testkit"
+    src: "."
+    caps: []
+    deps: [
+        Dep { name: "bloodytoml", source: .Path { path: "../bloodytoml" } }
+    ]
+}

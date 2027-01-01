@@ -1,0 +1,548 @@
+/// Writing TOML.
+namespace bloodytoml
+
+/// How the text looks that [[emit]] and [[encode]] write.
+@derive(Copy, Eq, Show)
+pub struct EmitOptions {
+    /// How many bytes a line may have. An array that needs more gets one line for each element. A string
+    /// is never cut, and neither is a table in an array, so a line can still be longer.
+    pub width: u64 = 100
+    /// Blanks before such an element. At most 100 are written.
+    pub indent: u64 = 4
+    /// Writes a string with line breaks as `"""` over several lines, but not inside `{ }`.
+    pub multiline_strings: bool = false
+}
+
+/// Writes a table as a document of TOML 1.0, which every reader of TOML understands.
+///
+/// [[parse]] gives the same table back: the same keys in the same order, and the same bits of every float.
+///
+/// Plain values come first, then each table with its `[header]` and each table of an array with its
+/// `[[header]]`, after a blank line. A table that holds only tables needs no header, unless it is empty.
+/// An array that holds anything but tables is written as `[1, 2]`.
+///
+/// In TOML nothing can follow a table with a header but more tables. So a table that stands before a
+/// plain value is written in its place, without a header: as `a = { b = 1 }`, or as `a.b = 1` for each
+/// key when one line is too short. To get headers for all tables, insert the plain values first.
+pub fn emit(table: Table, options: EmitOptions = EmitOptions {}) -> str {
+    let out = std.bytes.Bytes.new()
+    emit_into(table, mut out, options)
+    out.into_str_lossy()
+}
+
+/// Adds the text of [[emit]] at the end of `out`.
+pub fn emit_into(table: Table, mut out: std.bytes.Bytes, options: EmitOptions = EmitOptions {}) {
+    write_tree(mut out, Branch.All { table: table }, options)
+}
+
+/// The same text as [[emit]] writes for [[Doc.to_table]]. Comments and the way values were written are lost.
+/// To keep them, use [[Editor]].
+pub fn Doc.emit(doc: Doc, options: EmitOptions = EmitOptions {}) -> str { doc.root().emit(options) }
+
+/// Adds the text of [[Doc.emit]] at the end of `out`.
+pub fn Doc.emit_into(doc: Doc, mut out: std.bytes.Bytes, options: EmitOptions = EmitOptions {}) {
+    write_tree(mut out, doc.root(), options)
+}
+
+/// A table as a document of its own, see [[emit]]. Any other value the way it stands after `=`.
+pub fn Node.emit(n: Node, options: EmitOptions = EmitOptions {}) -> str {
+    let out = std.bytes.Bytes.new()
+    write_tree(mut out, n, options)
+    out.into_str_lossy()
+}
+
+/// Adds the text of [[Node.emit]] at the end of `out`.
+pub fn Node.emit_into(n: Node, mut out: std.bytes.Bytes, options: EmitOptions = EmitOptions {}) {
+    write_tree(mut out, n, options)
+}
+
+/// What a writer sees of a value.
+@derive(Copy)
+priv enum Look {
+    Text { bytes: [u8] }
+    Whole { number: i64 }
+    Real { number: f64 }
+    Truth { yes: bool }
+    Moment { moment: DateTime }
+    List
+    Keys
+}
+
+/// Anything that holds TOML values: a [[Node]] of a text, or a [[Value]].
+priv trait Tree {
+    fn look(t: Self) -> Look from { t }
+    /// Elements of a list or keys of a table.
+    fn size(t: Self) -> u64
+    fn child(t: Self, at: u64) -> Self from { t }
+    fn name_at(t: Self, at: u64) -> [u8] from { t }
+    fn push_flat(t: Self, mut out: std.bytes.Bytes, stop: u64, tall: bool) -> bool
+}
+
+/// A value or a whole table, without its text.
+@derive(Copy)
+priv enum Branch {
+    One { value: view Value }
+    All { table: view Table }
+}
+
+impl Tree for Branch {
+    fn look(b: Branch) -> Look {
+        match b {
+            .All { .. } => .Keys
+            .One { value } => match value {
+                .Str { value: text } => .Text { bytes: text }
+                .Int { value: number } => .Whole { number: number }
+                .Float { value: number } => .Real { number: number }
+                .Bool { value: yes } => .Truth { yes: yes }
+                .DateTime { value: moment } => .Moment { moment: moment }
+                .Array { .. } => .List
+                .Table { .. } => .Keys
+            }
+        }
+    }
+
+    fn size(b: Branch) -> u64 {
+        match b {
+            .All { table } => table.entries.len()
+            .One { value } => match value {
+                .Array { items } => items.len()
+                .Table { table } => table.entries.len()
+                .Str { .. } | .Int { .. } | .Float { .. } | .Bool { .. } | .DateTime { .. } => 0
+            }
+        }
+    }
+
+    fn child(b: Branch, at: u64) -> Branch {
+        match b {
+            .All { table } => .One { value: table.entries[at].value }
+            .One { value } => match value {
+                .Array { items } => .One { value: items[at] }
+                .Table { table } => .One { value: table.entries[at].value }
+                .Str { .. } | .Int { .. } | .Float { .. } | .Bool { .. } | .DateTime { .. } => b
+            }
+        }
+    }
+
+    fn name_at(b: Branch, at: u64) -> [u8] {
+        match b {
+            .All { table } => table.entries[at].key
+            .One { value } => match value {
+                .Table { table } => table.entries[at].key
+                .Str { .. } | .Int { .. } | .Float { .. } | .Bool { .. } | .DateTime { .. } | .Array { .. } => ""
+            }
+        }
+    }
+
+    fn push_flat(b: Branch, mut out: std.bytes.Bytes, stop: u64, tall: bool) -> bool {
+        push_flat_branch(mut out, b, stop, tall)
+    }
+}
+
+impl Tree for Node {
+    fn look(n: Node) -> Look {
+        match n.kind() {
+            .Str => .Text { bytes: n.as_str_bytes() ?? "" }
+            .Int => .Whole { number: n.as_i64() ?? 0 }
+            .Float => .Real { number: n.as_f64() ?? 0.0 }
+            .Bool => .Truth { yes: n.as_bool() ?? false }
+            .DateTime => if n.as_datetime() is .Some(moment) { .Moment { moment: moment } } else { .List }
+            .Array => .List
+            .Table => .Keys
+        }
+    }
+
+    fn size(n: Node) -> u64 { n.len() }
+
+    fn child(n: Node, at: u64) -> Node { n.at(at) ?? n }
+
+    fn name_at(n: Node, at: u64) -> [u8] {
+        if !n.is_table() || at >= n.len() { return "" }
+        key_of(n.store, n.src, child_at(n.store, n.store.nodes[n.id.to_u64()], at))
+    }
+
+    fn push_flat(n: Node, mut out: std.bytes.Bytes, stop: u64, tall: bool) -> bool {
+        push_flat_node(mut out, n, stop, tall)
+    }
+}
+
+/// Writes a value on one line, the way it stands after `=`.
+priv fn push_inline(mut out: std.bytes.Bytes, value: Value) {
+    let _ = push_flat_branch(mut out, Branch.One { value: value }, std.u64.MAX, false)
+}
+
+/// The same for a whole table: `{ a = 1 }`.
+priv fn push_inline_table(mut out: std.bytes.Bytes, table: Table) {
+    let _ = push_flat_branch(mut out, Branch.All { table: table }, std.u64.MAX, false)
+}
+
+priv fn push_flat_scalar(mut out: std.bytes.Bytes, look: Look, stop: u64, tall: bool) -> bool {
+    match look {
+        .Text { bytes } => {
+            if bytes.len() > stop.saturating_sub(out.len()) || (tall && has_break(bytes, 0, bytes.len())) { return false }
+            push_text(mut out, bytes)
+        }
+        .Whole { number } => out.push_i64(number)
+        .Real { number } => push_float(mut out, number)
+        .Truth { yes } => out.push_str(if yes { "true" } else { "false" })
+        .Moment { moment } => out.push_str("${moment}")
+        .List | .Keys => ()
+    }
+    out.len() <= stop
+}
+
+@derive(Copy)
+priv enum FlatBranch {
+    Value { value: view Value, tall: bool }
+    List { value: view Value, next: u64, tall: bool }
+    Keys { table: view Table, next: u64 }
+}
+
+priv fn push_flat_entry_head(mut out: std.bytes.Bytes, key: [u8], at: u64, stop: u64) -> bool {
+    if at > 0 { out.push_str(", ") }
+    if key.len() > stop.saturating_sub(out.len()) { return false }
+    push_name(mut out, key)
+    out.push_str(" = ")
+    out.len() <= stop
+}
+
+priv fn open_flat_list(mut out: std.bytes.Bytes, len: u64, stop: u64) -> bool {
+    // An element and its comma take three bytes or more.
+    if len > stop.saturating_sub(out.len()) / 3 + 1 { return false }
+    out.push_byte('[')
+    out.len() <= stop
+}
+
+priv fn open_flat_keys(mut out: std.bytes.Bytes, len: u64, stop: u64) -> bool {
+    out.push_str(if len == 0 { "{" } else { "{ " })
+    out.len() <= stop
+}
+
+priv fn close_flat_keys(mut out: std.bytes.Bytes, empty: bool, stop: u64) -> bool {
+    out.push_str(if empty { "}" } else { " }" })
+    out.len() <= stop
+}
+
+priv fn push_flat_branch(mut out: std.bytes.Bytes, root: Branch, stop: u64, tall: bool) -> bool {
+    let stack: Vec<FlatBranch> = []
+    match root {
+        .All { table } => {
+            if !open_flat_keys(mut out, table.entries.len(), stop) { return false }
+            stack.push(.Keys { table: table, next: 0 })
+        }
+        .One { value } => stack.push(.Value { value: value, tall: tall })
+    }
+    while stack.try_pop() is .Some(frame) {
+        match frame {
+            .Value { value, tall: t } => match value {
+                .Array { items } => {
+                    if !open_flat_list(mut out, items.len(), stop) { return false }
+                    stack.push(.List { value: value, next: 0, tall: t })
+                }
+                .Table { table } => {
+                    if !open_flat_keys(mut out, table.entries.len(), stop) { return false }
+                    stack.push(.Keys { table: table, next: 0 })
+                }
+                .Str { .. } | .Int { .. } | .Float { .. } | .Bool { .. } | .DateTime { .. } => {
+                    if !push_flat_scalar(mut out, Branch.One { value: value }.look(), stop, t) { return false }
+                }
+            }
+            .List { value, next, tall: t } => {
+                let .Array { items } = value else { continue }
+                if next == items.len() {
+                    out.push_byte(']')
+                    if out.len() > stop { return false }
+                    continue
+                }
+                if next > 0 { out.push_str(", ") }
+                stack.push(.List { value: value, next: next + 1, tall: t })
+                stack.push(.Value { value: items[next], tall: t })
+            }
+            .Keys { table, next } => {
+                if next == table.entries.len() {
+                    if !close_flat_keys(mut out, table.entries.is_empty(), stop) { return false }
+                    continue
+                }
+                if !push_flat_entry_head(mut out, table.entries[next].key, next, stop) { return false }
+                stack.push(.Keys { table: table, next: next + 1 })
+                stack.push(.Value { value: table.entries[next].value, tall: false })
+            }
+        }
+    }
+    out.len() <= stop
+}
+
+@derive(Copy)
+priv struct FlatNode {
+    priv id: u32
+    priv is_table: bool
+    priv next: u64
+    priv end: u64
+    priv tall: bool
+}
+
+priv fn open_flat_node(mut out: std.bytes.Bytes, node: Node, stop: u64, tall: bool, mut stack: Vec<FlatNode>) -> bool {
+    match node.look() {
+        .List => {
+            let sz = node.len()
+            if sz > stop.saturating_sub(out.len()) / 3 + 1 { return false }
+            out.push_byte('[')
+            stack.push(FlatNode { id: node.id, is_table: false, next: 0, end: sz, tall: tall })
+            out.len() <= stop
+        }
+        .Keys => {
+            let sz = node.len()
+            out.push_str(if sz == 0 { "{" } else { "{ " })
+            stack.push(FlatNode { id: node.id, is_table: true, next: 0, end: sz, tall: false })
+            out.len() <= stop
+        }
+        other => push_flat_scalar(mut out, other, stop, tall)
+    }
+}
+
+priv fn push_flat_node(mut out: std.bytes.Bytes, root: Node, stop: u64, tall: bool) -> bool {
+    let stack: Vec<FlatNode> = []
+    if !open_flat_node(mut out, root, stop, tall, mut stack) { return false }
+    while stack.try_pop() is .Some(frame) {
+        if frame.next == frame.end {
+            out.push_str(if !frame.is_table { "]" } else if frame.end == 0 { "}" } else { " }" })
+            if out.len() > stop { return false }
+            continue
+        }
+        if frame.next > 0 { out.push_str(", ") }
+        let cid = child_at(root.store, root.store.nodes[frame.id.to_u64()], frame.next)
+        if frame.is_table {
+            let key = key_of(root.store, root.src, cid)
+            if key.len() > stop.saturating_sub(out.len()) { return false }
+            push_name(mut out, key)
+            out.push_str(" = ")
+            if out.len() > stop { return false }
+        }
+        stack.push(FlatNode { next: frame.next + 1, ..frame })
+        let child = Node { store: root.store, src: root.src, id: cid }
+        let child_tall = if frame.is_table { false } else { frame.tall }
+        if !open_flat_node(mut out, child, stop, child_tall, mut stack) { return false }
+    }
+    out.len() <= stop
+}
+
+/// Writes on one line as long as `out` does not grow beyond `stop`. Answers whether that worked, and
+/// leaves half a value when not. With `tall` a string with line breaks does not work either, unless it is
+/// in a table.
+priv fn push_flat<T: Tree>(mut out: std.bytes.Bytes, t: T, stop: u64, tall: bool) -> bool {
+    t.push_flat(mut out, stop, tall)
+}
+
+/// Names of tables do not grow beyond about this many bytes. A table further in is written on one line,
+/// or its text would repeat a long name again and again.
+priv const LONGEST_NAME: u64 = 256
+
+/// Arrays further inside each other than this stay on one line, or there would be more blanks than text.
+priv const MOST_INDENTS: u64 = 16
+
+/// Writes whole lines.
+priv struct Writer {
+    priv out: std.bytes.Bytes
+    priv options: EmitOptions
+    /// Where this call began to write.
+    priv start: u64
+    /// The table being written, from the root, as in its header.
+    priv name: std.bytes.Bytes
+    /// How much of `name` the last header holds.
+    priv headed: u64
+}
+
+priv fn write_tree<T: Tree + Copy>(mut out: std.bytes.Bytes, t: T, options: EmitOptions) {
+    let start = out.len()
+    let w = Writer { out: std.mem.take(mut out), options: options, start: start, name: std.bytes.Bytes.new(), headed: 0 }
+    match t.look() {
+        .Keys => w.body(t, w.lines_of(t))
+        .List => w.list(t, start, 0)
+        .Text { bytes } => w.text(bytes)
+        .Whole { .. } | .Real { .. } | .Truth { .. } | .Moment { .. } => {
+            let _ = push_flat(mut w.out, t, std.u64.MAX, false)
+        }
+    }
+    out = move w.out
+}
+
+/// The keys of a table, whose header is there already: `lines` of them on lines of their own, all others
+/// with headers.
+priv fn Writer.body<T: Tree + Copy>(mut w: Writer, t: T, lines: u64) {
+    w.headed = w.name.len()
+    for i in 0..lines { w.line(t.child(i), t.name_at(i)) }
+    for i in lines..t.size() { w.section(t.child(i), t.name_at(i)) }
+}
+
+/// How many keys of this table cannot have a header: all up to the last one that is no table.
+priv fn Writer.lines_of<T: Tree>(w: Writer, t: T) -> u64 {
+    let count = t.size()
+    while count > 0 && w.takes_header(t.child(count - 1), t.name_at(count - 1)) { count -= 1 }
+    count
+}
+
+/// Whether this is a table or an array that holds only tables.
+priv fn Writer.takes_header<T: Tree>(w: Writer, t: T, key: [u8]) -> bool {
+    if w.name.len() + key.len() > LONGEST_NAME { return false }
+    match t.look() {
+        .Keys => true
+        .List => {
+            for i in 0..t.size() {
+                let element = t.child(i)
+                if !(element.look() is .Keys) { return false }
+            }
+            t.size() > 0
+        }
+        .Text { .. } | .Whole { .. } | .Real { .. } | .Truth { .. } | .Moment { .. } => false
+    }
+}
+
+/// A table, or an array of tables, with headers.
+priv fn Writer.section<T: Tree + Copy>(mut w: Writer, t: T, key: [u8]) {
+    let before = w.name.len()
+    w.enter(key)
+    if t.look() is .Keys {
+        let lines = w.lines_of(t)
+        if lines > 0 || t.size() == 0 { w.header("[", "]\n") }
+        w.body(t, lines)
+    } else {
+        for i in 0..t.size() {
+            w.header("[[", "]]\n")
+            w.body(t.child(i), w.lines_of(t.child(i)))
+        }
+    }
+    w.name.truncate(before)
+}
+
+priv fn Writer.enter(mut w: Writer, key: [u8]) {
+    if !w.name.is_empty() { w.name.push_byte('.') }
+    push_name(mut w.name, key)
+}
+
+priv fn Writer.header(mut w: Writer, open: str, close: str) {
+    if w.out.len() > w.start { w.out.push_byte('\n') }
+    w.out.push_str(open)
+    w.out.push_bytes(w.name.view_of())
+    w.out.push_str(close)
+}
+
+/// One key and its value on a line, or a table with one line for each of its keys.
+priv fn Writer.line<T: Tree + Copy>(mut w: Writer, t: T, key: [u8]) {
+    let start = w.out.len()
+    if w.name.len() > w.headed {
+        let from = if w.headed == 0 { 0 } else { w.headed + 1 }
+        w.out.push_bytes(w.name.view_range(from, w.name.len()))
+        w.out.push_byte('.')
+    }
+    push_name(mut w.out, key)
+    w.out.push_str(" = ")
+    match t.look() {
+        .Text { bytes } => w.text(bytes)
+        .List => w.list(t, start, 0)
+        .Keys => {
+            let value = w.out.len()
+            if !push_flat(mut w.out, t, start.saturating_add(w.options.width), false) {
+                if w.name.len() + key.len() <= LONGEST_NAME && t.size() > 0 {
+                    w.out.truncate(start)
+                    let before = w.name.len()
+                    w.enter(key)
+                    for i in 0..t.size() { w.line(t.child(i), t.name_at(i)) }
+                    w.name.truncate(before)
+                    return ()
+                }
+                w.out.truncate(value)
+                let _ = push_flat(mut w.out, t, std.u64.MAX, false)
+            }
+        }
+        .Whole { .. } | .Real { .. } | .Truth { .. } | .Moment { .. } => {
+            let _ = push_flat(mut w.out, t, std.u64.MAX, false)
+        }
+    }
+    w.out.push_byte('\n')
+}
+
+/// An array: on the line that began at `line` when it fits, otherwise with one line for each element.
+/// `level` counts the arrays around it, each of which puts a comma after it.
+priv fn Writer.list<T: Tree + Copy>(mut w: Writer, t: T, line: u64, level: u64) {
+    let value = w.out.len()
+    let whole = t.size() == 0 || level == MOST_INDENTS
+    let comma = if level == 0 { 0 } else { 1 }
+    let stop = if whole { std.u64.MAX } else { line.saturating_add(w.options.width).saturating_sub(comma) }
+    if push_flat(mut w.out, t, stop, w.options.multiline_strings && !whole) { return () }
+    w.out.truncate(value)
+    w.out.push_str("[\n")
+    for i in 0..t.size() {
+        let start = w.out.len()
+        w.blanks(level + 1)
+        let child = t.child(i)
+        match child.look() {
+            .Text { bytes } => w.text(bytes)
+            .List => w.list(child, start, level + 1)
+            .Keys | .Whole { .. } | .Real { .. } | .Truth { .. } | .Moment { .. } => {
+                let _ = push_flat(mut w.out, child, std.u64.MAX, false)
+            }
+        }
+        w.out.push_str(",\n")
+    }
+    w.blanks(level)
+    w.out.push_byte(']')
+}
+
+priv fn Writer.blanks(mut w: Writer, level: u64) {
+    let end = w.out.len() + level * std.num.min(w.options.indent, 100)
+    w.out.resize(end, ' ')
+}
+
+/// A string on a line of its own.
+priv fn Writer.text(mut w: Writer, bytes: [u8]) {
+    if w.options.multiline_strings && has_break(bytes, 0, bytes.len()) {
+        push_tall_text(mut w.out, bytes)
+    } else {
+        push_text(mut w.out, bytes)
+    }
+}
+
+/// A key as in a name with dots.
+priv fn push_name(mut out: std.bytes.Bytes, key: [u8]) {
+    if is_bare(key) { out.push_bytes(key) } else { push_text(mut out, key) }
+}
+
+/// A string in double quotes. Every escape of JSON means the same in TOML, but TOML also wants one for
+/// the character 0x7F.
+priv fn push_text(mut out: std.bytes.Bytes, bytes: [u8]) {
+    std.json.push_str_bytes_with(mut out, bytes, std.json.PutStrOptions { escape_del: true })
+}
+
+/// A string in three double quotes, with its line breaks and tabs as they are.
+priv fn push_tall_text(mut out: std.bytes.Bytes, bytes: [u8]) {
+    // A line break right after the quotes does not belong to the string.
+    out.push_str("\"\"\"\n")
+    let quotes: u64 = 0
+    for i in 0..bytes.len() {
+        let c = bytes[i]
+        quotes = if c == '"' { quotes + 1 } else { 0 }
+        // A carriage return has to stay one, and three quotes must not stand side by side.
+        if c == '"' && (quotes == 3 || i + 1 == bytes.len()) {
+            out.push_str("\\\"")
+            quotes = 0
+        } else if c == '\n' || c == '\t' || c == '"' {
+            out.push_byte(c)
+        } else {
+            std.json.push_escape_byte_with(mut out, c, true)
+        }
+    }
+    out.push_str("\"\"\"")
+}
+
+/// The shortest text that reads back as the same float.
+priv fn push_float(mut out: std.bytes.Bytes, number: f64) {
+    if !number.is_finite() {
+        let negative = std.f64.to_bits(number) >> 63 == 1
+        if negative { out.push_byte('-') }
+        out.push_str(if number.is_nan() { "nan" } else { "inf" })
+        return ()
+    }
+    let room: [u8; 32] = [0; 32]
+    let end: u64 = 0
+    std.json.put_f64(mut room, mut end, number)
+    out.push_bytes(room[0..end])
+}

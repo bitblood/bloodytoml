@@ -1,0 +1,165 @@
+namespace bloodytoml_testkit
+
+/// Realistic multi-section TOML 1.0 server configuration with comments, arrays, and nested tables.
+pub fn server_config() -> str {
+    """
+# Service configuration
+[server]
+host = "127.0.0.1"
+port = 8080
+tls = false
+workers = 4
+allowed_origins = ["https://app.example", "https://admin.example"]
+
+[database]
+url = "postgres://localhost:5432/app"
+max_connections = 32
+timeout_seconds = 15.5
+
+[[routes]]
+path = "/health"
+methods = ["GET"]
+
+[[routes]]
+path = "/api/v1/items"
+methods = ["GET", "POST"]
+"""
+}
+
+/// Commented document with leading, inline, and section comments for editor and formatter tests.
+pub fn commented_document() -> str {
+    """
+# Top-level comment
+[app]
+# Name of the package
+name = "bloodytoml" # inline comment
+version = "0.1.0"
+tags = [
+    # Primary format
+    "toml", # keep me
+    "parser",
+]
+
+# Runtime tuning
+[app.limits]
+max_bytes = 65536 # default cap
+strict = true # enforce 1.0 rules
+# Trailing comment
+"""
+}
+
+/// Commented document using Windows CRLF (`\r\n`) line endings to verify line-ending preservation.
+pub fn crlf_commented_document() -> str {
+    "# CRLF header\r\n[service]\r\n# inline note\r\nhost = \"127.0.0.1\" # loopback\r\nport = 8080\r\n"
+}
+
+/// Document with quoted keys, dotted keys, unicode escapes, multiline strings, literal strings,
+/// negative zero, inf/nan floats, empty tables/arrays, and nested arrays of tables.
+pub fn tricky_edge_cases() -> str {
+    """
+# Quoted and dotted keys
+"" = "empty key"
+"a.b" = "literal dot"
+'quoted "key"' = 1
+nested.dotted.key = "deep"
+
+# Multiline basic and literal strings
+multi_basic = \"\"\"
+line one \\
+  joined
+line two\"\"\"
+multi_literal = '''
+C:\\raw\\path
+no \\escapes\\ here
+'''
+
+# Special numbers and empty containers
+neg_zero = -0.0
+pos_inf = +inf
+neg_inf = -inf
+empty_arr = []
+empty_tbl = {}
+
+[empty_section]
+
+[[outer]]
+name = "a"
+[[outer.inner]]
+value = 1
+[[outer.inner]]
+value = 2
+"""
+}
+
+/// Document exercising every TOML scalar and container kind (strings, ints, floats, bools,
+/// all four datetime forms, arrays, inline tables, and array of tables).
+pub fn all_scalar_types() -> str {
+    """
+title = "all types"
+literal = 'C:\\Users\\dev'
+integer = -42
+hex = 0xdead_beef
+float = 3.14159
+infinity = inf
+flag = true
+offset_dt = 2026-01-01T12:30:00Z
+local_dt = 2026-01-01T12:30:00
+local_date = 2026-01-01
+local_time = 12:30:00.5
+numbers = [1, 2, 3]
+inline = { x = 1, y = 2 }
+
+[[items]]
+name = "first"
+
+[[items]]
+name = "second"
+"""
+}
+
+/// Named TOML 1.1 samples that strict TOML 1.0 must reject with `.NeedsNewerSpec`.
+pub fn v1_1_only_samples() -> Vec<(str, str)> {
+    [
+        ("multiline inline table", "point = {\n    x = 1,\n    y = 2,\n}\n"),
+        ("trailing comma in inline table", "point = { x = 1, y = 2, }\n"),
+        ("hex escape", "s = \"\\x41\"\n"),
+        ("escape char", "s = \"\\e[31m\"\n"),
+        ("time without seconds", "t = 12:30\n"),
+        ("utf8 bom", "\u{feff}a = 1\n"),
+    ]
+}
+
+/// Named malformed TOML inputs paired with their expected `ErrorKind`.
+pub fn malformed_cases() -> Vec<(str, str, bloodytoml.ErrorKind)> {
+    [
+        ("unclosed string", "name = \"unterminated\n", .UnclosedString),
+        ("unclosed array", "items = [1, 2\n", .UnclosedArray),
+        ("unclosed inline table", "cfg = { a = 1\n", .UnclosedTable),
+        ("missing equals", "name \"value\"\n", .Expected { what: .Equals }),
+        ("missing value", "name =\n", .Expected { what: .Value }),
+        ("bad escape", "s = \"\\q\"\n", .BadEscape),
+        ("bad number", "n = 1__2\n", .BadNumber),
+        ("bad datetime", "d = 2026-02-30\n", .BadDateTime),
+        ("duplicate key", "a = 1\na = 2\n", .DuplicateKey { line: 1 }),
+        ("control char", "a = \"\u{0007}\"\n", .ControlCharacter),
+    ]
+}
+
+/// Programmatically constructed `bloodytoml.Table` covering scalars, arrays, and nested tables.
+pub fn table_builder_sample() -> bloodytoml.Table {
+    let root = bloodytoml.Table.new()
+    root.insert("name", .Str { value: "bloodytoml" })
+    root.insert("port", .Int { value: 8080 })
+    root.insert("ratio", .Float { value: 0.75 })
+    root.insert("enabled", .Bool { value: true })
+    root.insert(
+        "ports",
+        .Array { items: [.Int { value: 80 }, .Int { value: 443 }] },
+    )
+
+    let server = bloodytoml.Table.new()
+    server.insert("host", .Str { value: "localhost" })
+    server.insert("retries", .Int { value: 3 })
+    root.insert("server", .Table { table: server })
+    root
+}

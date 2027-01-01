@@ -1,0 +1,12 @@
+// Only `bloodytoml` may construct a `Node`.
+namespace misuse
+
+fn fake(other: bloodytoml.Node) -> bloodytoml.Node from { other } {
+    bloodytoml.Node { id: 0, ..other } //~ privacy_violation
+}
+//~ fixed
+namespace misuse
+
+fn root(doc: bloodytoml.Doc) -> bloodytoml.Node from { doc } {
+    doc.root()
+}

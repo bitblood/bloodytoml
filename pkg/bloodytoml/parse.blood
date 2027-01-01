@@ -1,0 +1,574 @@
+/// The reader: one pass over the text, which adds a node for every value.
+namespace bloodytoml
+
+/// Reads a text or UTF-8 bytes. The document keeps its own copy of them.
+pub fn parse(bytes: [u8], options: Options = Options {}) -> Doc fails { Error } {
+    refuse_large(bytes, options)?
+    let doc = Doc.new()
+    doc.parse_into(bytes, options)?
+    doc
+}
+
+/// Reads another text or UTF-8 bytes into the memory of `doc`. After an error the document is empty.
+pub fn Doc.parse_into(mut doc: Doc, bytes: [u8], options: Options = Options {}) -> () fails { Error } {
+    doc.reset()
+    refuse_large(bytes, options)?
+    let own = std.mem.take(mut doc.src)
+    own.push_bytes(bytes)
+    let result = try read_all(mut doc.store, own, options)
+    doc.src = own
+    if result is .Err(e) {
+        doc.src.clear()
+        fail e
+    }
+}
+
+/// Reads a text or UTF-8 bytes without copying them. The returned root node borrows both `s` and `bytes`.
+pub fn Scratch.parse_view(mut s: Scratch, bytes: [u8], options: Options = Options {}) -> Node from { s, bytes } fails { Error } {
+    clear_nodes(mut s.store)
+    refuse_large(bytes, options)?
+    read_all(mut s.store, bytes, options)?
+    Node { store: s.store, src: bytes, id: 0 }
+}
+
+/// Places in the text and in `Doc.text` are kept in 32 bits. A key takes up to three times as many
+/// bytes there as in the text.
+priv const LARGEST_TEXT: u64 = 1_073_741_824
+
+priv fn refuse_large(bytes: [u8], options: Options) -> () fails { Error } {
+    let max = std.num.min(options.max_input_bytes, LARGEST_TEXT)
+    if bytes.len() > max { fail Error { kind: .InputTooLarge { max: max }, key: "", line: 1, column: 1, offset: 0 } }
+}
+
+/// Why and where the reader stopped, before the line and the full name are known.
+priv struct Stop {
+    priv kind: ErrorKind
+    priv at: u64
+}
+
+/// What the reader has to know apart from its place in the text.
+@derive(Copy)
+priv struct Reader {
+    priv spec: Spec
+    priv max_depth: u64
+    priv max_nodes: u64
+    /// The table that the next pair goes into: that of the last header, or the root.
+    priv section: u32
+    /// The innermost array or inline table that is not closed yet, or 0.
+    priv open: u32
+    /// How many tables and arrays there are around the next value.
+    priv depth: u64
+    /// The table or array being filled, and the key being read in it. Only errors look at them.
+    priv here: u32
+    priv key: Name
+    /// Bytes of the input whose UTF-8 has already been checked.
+    priv validated: u64
+}
+
+priv fn read_all(mut store: Store, b: [u8], options: Options) -> () fails { Error } {
+    let r = Reader {
+        spec: options.spec,
+        max_depth: options.max_depth,
+        max_nodes: options.max_nodes,
+        section: 0,
+        open: 0,
+        depth: 0,
+        here: 0,
+        key: NO_NAME,
+        validated: 0,
+    }
+    clear_index(mut store.index, options.hash_seed)
+    let marks = std.mem.replace(mut store.marks, Marks { key_ends: [], text_stops: [] })
+    mark_window(mut marks, b, 0, MARK_WINDOW)
+    let result = try read_document(mut r, mut store, mut marks, b)
+    store.marks = marks
+    if result is .Err(stop) {
+        let place = place_at(b, stop.at)
+        let name = failing_name(store, b, r, stop.kind)
+        clear_nodes(mut store)
+        fail Error { kind: stop.kind.clone(), key: name, line: place.line, column: place.column, offset: stop.at }
+    }
+}
+
+/// Full name of what was being read when the reader stopped.
+priv fn failing_name(store: Store, b: [u8], r: Reader, kind: ErrorKind) -> str {
+    let around = path_to(store, b, r.here)
+    if is_name(r.key) {
+        let key = quote_key(text_of(name_bytes(store, b, r.key)))
+        return if around.is_empty() { key } else { "${around}.${key}" }
+    }
+    let between_elements = match kind {
+        .Expected { what: .CommaOrBracket } | .UnclosedArray | .ControlCharacter => true
+        _ => false
+    }
+    let rec = store.nodes[r.here.to_u64()]
+    if rec.kind == .Array && !between_elements { "${around}[${count_of(rec)}]" } else { around }
+}
+
+priv fn read_document(mut r: Reader, mut store: Store, mut marks: Marks, b: [u8]) -> () fails { Stop } {
+    r.validated = validate_prefix(b, 0, marks.marked)?
+    // A leading UTF-8 byte order mark is allowed in TOML 1.1 only.
+    let at: u64 = 0
+    if std.bytes.starts_with(b, "\u{feff}") {
+        if r.spec == .V1_0 { fail Stop { kind: .NeedsNewerSpec, at: 0 } }
+        at = 3
+    }
+    loop {
+        ensure_window(mut r, mut marks, b, at)?
+        let s = source_of(marks, b)
+        at = skip_lines(s, at)?
+        if at == b.len() {
+            if r.validated < b.len() { r.validated = validate_prefix(b, r.validated, b.len())? }
+            return ()
+        }
+        ensure_window(mut r, mut marks, b, at)?
+        at = if b[at] == '[' {
+            read_header(mut r, mut store, mut marks, b, at)?
+        } else {
+            read_pair(mut r, mut store, mut marks, b, r.section, at)?
+        }
+        if r.open != 0 { at = read_brackets(mut r, mut store, mut marks, b, at)? }
+        ensure_window(mut r, mut marks, b, at)?
+        at = end_line(source_of(marks, b), at)?
+        r.here = r.section
+        r.key = NO_NAME
+    }
+}
+
+@inline(always)
+priv fn ensure_window(mut r: Reader, mut marks: Marks, b: [u8], at: u64) -> () fails { Stop } {
+    if at >= marks.marked && marks.marked < b.len() { refill_window(mut r, mut marks, b, at)? }
+}
+
+@inline(never)
+priv fn refill_window(mut r: Reader, mut marks: Marks, b: [u8], at: u64) -> () fails { Stop } {
+    mark_window(mut marks, b, at, MARK_WINDOW)
+    if marks.marked > r.validated { r.validated = validate_prefix(b, r.validated, marks.marked)? }
+}
+
+/// Validates UTF-8 in `b[from..to]`, backing off by up to 3 bytes when `to < b.len()` falls inside
+/// a multibyte character.
+priv fn validate_prefix(b: [u8], from: u64, to: u64) -> u64 fails { Stop } {
+    let end = to
+    if end < b.len() && (b[end] & 0xC0) == 0x80 {
+        let cut = start_of_character(b, end)
+        if cut >= from && cut < end && b[cut] >= 0xC2 && b[cut] <= 0xF4 { end = cut }
+    }
+    std.bytes.validate_utf8(b[from..end]) catch {
+        std.Malformed { at } => fail Stop { kind: .NotUtf8, at: start_of_character(b, from + at) }
+    }
+    end
+}
+
+/// Where the character starts that breaks off at `at`.
+priv fn start_of_character(b: [u8], at: u64) -> u64 {
+    // The first byte says how many follow, up to three. The bytes behind it are below 0xC0.
+    for back in 1u64..4 {
+        if back > at || b[at - back] < 0x80 { return at }
+        let first = b[at - back]
+        if first < 0xC0 { continue }
+        let length: u64 = if first >= 0xF0 { 4 } else if first >= 0xE0 { 3 } else { 2 }
+        return if back < length { at - back } else { at }
+    }
+    at
+}
+
+/// Reads `[a.b]` or `[[a.b]]`. The pairs that follow go into its table.
+priv fn read_header(mut r: Reader, mut store: Store, mut marks: Marks, b: [u8], start: u64) -> u64 fails { Stop } {
+    let many = byte_at(b, start + 1) == '['
+    let brackets: u64 = if many { 2 } else { 1 }
+    let at = start + brackets
+    let table: u32 = 0
+    r.here = 0
+    r.depth = 0
+    loop {
+        at = skip_blanks(b, at)
+        ensure_window(mut r, mut marks, b, at)?
+        let s = source_of(marks, b)
+        let key_at = at
+        let (name, key_end) = read_key(mut store, s, at, r.spec)?
+        r.here = table
+        r.key = name
+        r.depth += 1
+        at = skip_blanks(b, key_end)
+        let found = find_child(mut store, b, table, name, key_at)?
+        if byte_at(b, at) == '.' {
+            at += 1
+            if found == 0 {
+                table = add_table(mut r, mut store, s, table, name, .Implicit, Span { start: key_at, end: key_end })?
+            } else {
+                table = through_header(store, b, found, key_at)?
+                // The element of an array of tables is one step deeper than the array.
+                if table != found { r.depth += 1 }
+            }
+            continue
+        }
+        if byte_at(b, at) != ']' || (many && byte_at(b, at + 1) != ']') {
+            fail Stop { kind: .Expected { what: .ClosingBracket }, at: at }
+        }
+        let whole = Span { start: start, end: at + brackets }
+        r.section = if many {
+            open_element(mut r, mut store, s, table, name, found, key_at, whole)?
+        } else {
+            open_table(mut r, mut store, s, table, name, found, key_at, whole)?
+        }
+        r.here = r.section
+        r.key = NO_NAME
+        return whole.end
+    }
+}
+
+/// The table a header leads through at `id`: that table, or the last element of an array of tables.
+priv fn through_header(store: Store, b: [u8], id: u32, key_at: u64) -> u32 fails { Stop } {
+    let rec = store.nodes[id.to_u64()]
+    if rec.kind == .Array && rec.style == .Header { return child_at(store, rec, count_of(rec).to_u64() - 1) }
+    if rec.kind != .Table || rec.style == .Inline { fail cannot_add(b, rec, key_at) }
+    id
+}
+
+/// Nothing can be added to `rec`: it is no table, or a table that is complete.
+priv fn cannot_add(b: [u8], rec: Rec, key_at: u64) -> Stop {
+    let line = place_at(b, rec.start.to_u64()).line
+    Stop { kind: if rec.kind == .Table { .TableTwice { line: line } } else { .NotATable { line: line } }, at: key_at }
+}
+
+/// `[name]`: a new table, or one that so far was only part of longer names.
+priv fn open_table(mut r: Reader, mut store: Store, s: Source, parent: u32, name: Name, found: u32, key_at: u64, whole: Span) -> u32 fails { Stop } {
+    if found == 0 { return add_table(mut r, mut store, s, parent, name, .Header, whole)? }
+    let rec = store.nodes[found.to_u64()]
+    if rec.kind != .Table || rec.style != .Implicit { fail cannot_add(s.bytes, rec, key_at) }
+    store.nodes[found.to_u64()].style = .Header
+    store.nodes[found.to_u64()].start = whole.start.to_u32()
+    store.nodes[found.to_u64()].end = whole.end.to_u32()
+    found
+}
+
+/// `[[name]]`: one more table at the end of an array that only such headers fill.
+priv fn open_element(mut r: Reader, mut store: Store, s: Source, parent: u32, name: Name, found: u32, key_at: u64, whole: Span) -> u32 fails { Stop } {
+    let list = found
+    if found == 0 {
+        list = add_container(mut r, mut store, s, parent, name, .Array, .Header, whole)?
+    } else {
+        let rec = store.nodes[found.to_u64()]
+        // To add to `a = [..]` is as wrong as to write a table again.
+        if rec.kind == .Array && rec.style != .Header {
+            fail Stop { kind: .TableTwice { line: place_at(s.bytes, rec.start.to_u64()).line }, at: key_at }
+        }
+        if rec.kind != .Array { fail cannot_add(s.bytes, rec, key_at) }
+    }
+    r.depth += 1
+    add_table(mut r, mut store, s, list, NO_NAME, .Header, whole)?
+}
+
+/// Reads `a.b = value` into `into`. An array or inline table is only opened, see [[read_brackets]].
+@inline(always)
+priv fn read_pair(mut r: Reader, mut store: Store, mut marks: Marks, b: [u8], into: u32, from: u64) -> u64 fails { Stop } {
+    ensure_window(mut r, mut marks, b, from)?
+    let s = source_of(marks, b)
+    let (name, key_end) = read_key(mut store, s, from, r.spec)?
+    r.here = into
+    r.key = name
+    let at = skip_blanks(b, key_end)
+    if byte_at(b, at) == '.' {
+        return read_dotted_pair(mut r, mut store, mut marks, b, into, name, Span { start: from, end: key_end }, at)?
+    }
+    finish_pair(mut r, mut store, s, into, name, from, at, r.depth + 1)?
+}
+
+/// Reads a pair whose key has dots. All parts but the last one name a table each.
+priv fn read_dotted_pair(
+    mut r: Reader,
+    mut store: Store,
+    mut marks: Marks,
+    b: [u8],
+    into: u32,
+    first: Name,
+    first_span: Span,
+    dot_at: u64,
+) -> u64 fails { Stop } {
+    let depth = r.depth + 1
+    let table = through_dotted(mut r, mut store, source_of(marks, b), into, first, first_span, depth)?
+    depth += 1
+    let at = skip_blanks(b, dot_at + 1)
+    loop {
+        ensure_window(mut r, mut marks, b, at)?
+        let s = source_of(marks, b)
+        let key_at = at
+        let (name, key_end) = read_key(mut store, s, at, r.spec)?
+        r.here = table
+        r.key = name
+        at = skip_blanks(b, key_end)
+        if byte_at(b, at) != '.' { return finish_pair(mut r, mut store, s, table, name, key_at, at, depth)? }
+        at = skip_blanks(b, at + 1)
+        table = through_dotted(mut r, mut store, s, table, name, Span { start: key_at, end: key_end }, depth)?
+        depth += 1
+    }
+}
+
+/// The table that one part of a key with dots names. Such a key may add to tables that dotted keys or
+/// longer headers made, and to no others.
+priv fn through_dotted(mut r: Reader, mut store: Store, s: Source, table: u32, name: Name, key: Span, depth: u64) -> u32 fails { Stop } {
+    let found = find_child(mut store, s.bytes, table, name, key.start)?
+    if found == 0 {
+        if depth > r.max_depth { fail Stop { kind: .TooDeep { max: r.max_depth }, at: key.start } }
+        return add_table(mut r, mut store, s, table, name, .Dotted, key)?
+    }
+    let rec = store.nodes[found.to_u64()]
+    if rec.kind != .Table || (rec.style != .Dotted && rec.style != .Implicit) { fail cannot_add(s.bytes, rec, key.start) }
+    store.nodes[found.to_u64()].style = .Dotted
+    found
+}
+
+/// Reads `= value` at `from` for a key whose table is known.
+@inline(always)
+priv fn finish_pair(mut r: Reader, mut store: Store, s: Source, table: u32, name: Name, key_at: u64, from: u64, depth: u64) -> u64 fails { Stop } {
+    let found = find_child(mut store, s.bytes, table, name, key_at)?
+    if found != 0 {
+        let line = place_at(s.bytes, store.nodes[found.to_u64()].start.to_u64()).line
+        fail Stop { kind: .DuplicateKey { line: line }, at: key_at }
+    }
+    if byte_at(s.bytes, from) != '=' { fail Stop { kind: .Expected { what: .Equals }, at: from } }
+    read_value(mut r, mut store, s, table, name, skip_blanks(s.bytes, from + 1), depth)?
+}
+
+/// Reads the value at `at`, which will sit `depth` deep. An array or inline table is only opened.
+@inline(always)
+priv fn read_value(mut r: Reader, mut store: Store, s: Source, parent: u32, name: Name, at: u64, depth: u64) -> u64 fails { Stop } {
+    let c = byte_at(s.bytes, at)
+    if c == '[' || c == '{' {
+        r.depth = depth
+        r.open = add_container(mut r, mut store, s, parent, name, if c == '[' { .Array } else { .Table }, .Inline, Span { start: at, end: at })?
+        r.here = r.open
+        r.key = NO_NAME
+        return at + 1
+    }
+    let rec = read_plain(mut store, s, at, r.spec)?
+    add_node(mut r, mut store, s, parent, name, rec)?
+    rec.end.to_u64()
+}
+
+/// Reads on until no array or inline table is open any more. However deep they sit inside each other,
+/// this takes no more stack.
+priv fn read_brackets(mut r: Reader, mut store: Store, mut marks: Marks, b: [u8], from: u64) -> u64 fails { Stop } {
+    let at = from
+    while r.open != 0 {
+        at = if store.nodes[r.open.to_u64()].kind == .Array {
+            read_elements(mut r, mut store, mut marks, b, at)?
+        } else {
+            read_inline_pairs(mut r, mut store, mut marks, b, at)?
+        }
+    }
+    at
+}
+
+/// Reads elements of the open array until it ends or one of them opens another bracket.
+priv fn read_elements(mut r: Reader, mut store: Store, mut marks: Marks, b: [u8], from: u64) -> u64 fails { Stop } {
+    let array = r.open
+    let depth = r.depth + 1
+    let at = from
+    loop {
+        ensure_window(mut r, mut marks, b, at)?
+        let s = source_of(marks, b)
+        at = skip_lines(s, at)?
+        if byte_at(b, at) == ']' { return close_bracket(mut r, mut store, s, at)? }
+        if at == b.len() { fail Stop { kind: .UnclosedArray, at: store.nodes[array.to_u64()].start.to_u64() } }
+        ensure_window(mut r, mut marks, b, at)?
+        at = read_value(mut r, mut store, source_of(marks, b), array, NO_NAME, at, depth)?
+        if r.open != array { return at }
+        ensure_window(mut r, mut marks, b, at)?
+        at = skip_comma(store, source_of(marks, b), array, at)?
+    }
+}
+
+/// Behind an element: skips a comma, if the array does not end here.
+@inline(always)
+priv fn skip_comma(store: Store, s: Source, array: u32, from: u64) -> u64 fails { Stop } {
+    let at = skip_lines(s, from)?
+    let c = byte_at(s.bytes, at)
+    if c == ',' { return at + 1 }
+    if c == ']' { return at }
+    if at == s.bytes.len() { fail Stop { kind: .UnclosedArray, at: store.nodes[array.to_u64()].start.to_u64() } }
+    fail Stop { kind: .Expected { what: .CommaOrBracket }, at: at }
+}
+
+/// Reads pairs of the open inline table until it ends or one of their values opens another bracket.
+priv fn read_inline_pairs(mut r: Reader, mut store: Store, mut marks: Marks, b: [u8], from: u64) -> u64 fails { Stop } {
+    let table = r.open
+    let at = from
+    loop {
+        ensure_window(mut r, mut marks, b, at)?
+        let s = source_of(marks, b)
+        at = skip_in_table(s, at, r.spec)?
+        if byte_at(b, at) == '}' { return close_bracket(mut r, mut store, s, at)? }
+        if at == b.len() { fail Stop { kind: .UnclosedTable, at: store.nodes[table.to_u64()].start.to_u64() } }
+        at = read_pair(mut r, mut store, mut marks, b, table, at)?
+        if r.open != table { return at }
+        r.here = table
+        r.key = NO_NAME
+        ensure_window(mut r, mut marks, b, at)?
+        at = skip_comma_in_table(store, source_of(marks, b), table, at, r.spec)?
+    }
+}
+
+/// Behind a pair: skips a comma, if the inline table does not end here.
+priv fn skip_comma_in_table(store: Store, s: Source, table: u32, from: u64, spec: Spec) -> u64 fails { Stop } {
+    let at = skip_in_table(s, from, spec)?
+    let c = byte_at(s.bytes, at)
+    if c == '}' { return at }
+    if at == s.bytes.len() { fail Stop { kind: .UnclosedTable, at: store.nodes[table.to_u64()].start.to_u64() } }
+    if c != ',' { fail Stop { kind: .Expected { what: .CommaOrBrace }, at: at } }
+    let next = skip_blanks(s.bytes, at + 1)
+    if spec == .V1_0 && byte_at(s.bytes, next) == '}' { fail Stop { kind: .NeedsNewerSpec, at: next } }
+    next
+}
+
+/// Skips what may stand between the parts of an inline table: blanks and, since 1.1, whole lines.
+@inline(always)
+priv fn skip_in_table(s: Source, from: u64, spec: Spec) -> u64 fails { Stop } {
+    let at = skip_blanks(s.bytes, from)
+    let end = skip_lines(s, at)?
+    if end != at && spec == .V1_0 { fail Stop { kind: .NeedsNewerSpec, at: at } }
+    end
+}
+
+/// Closes the innermost open bracket at `at` and goes on in the one around it, if there is one.
+priv fn close_bracket(mut r: Reader, mut store: Store, s: Source, at: u64) -> u64 fails { Stop } {
+    let closed = store.nodes[r.open.to_u64()]
+    store.nodes[r.open.to_u64()].end = (at + 1).to_u32()
+    // A key with dots puts tables between two brackets.
+    let around = closed.parent
+    r.depth -= 1
+    while store.nodes[around.to_u64()].style == .Dotted {
+        around = store.nodes[around.to_u64()].parent
+        r.depth -= 1
+    }
+    if store.nodes[around.to_u64()].style != .Inline {
+        r.open = 0
+        r.here = closed.parent
+        r.key = name_of(closed)
+        return at + 1
+    }
+    r.open = around
+    r.here = around
+    r.key = NO_NAME
+    if store.nodes[around.to_u64()].kind == .Array { skip_comma(store, s, around, at + 1)? } else { skip_comma_in_table(store, s, around, at + 1, r.spec)? }
+}
+
+/// Adds an empty table, which sits `r.depth` deep.
+priv fn add_table(mut r: Reader, mut store: Store, s: Source, parent: u32, name: Name, style: Style, place: Span) -> u32 fails { Stop } {
+    add_container(mut r, mut store, s, parent, name, .Table, style, place)?
+}
+
+priv fn add_container(mut r: Reader, mut store: Store, s: Source, parent: u32, name: Name, kind: Kind, style: Style, place: Span) -> u32 fails { Stop } {
+    if r.depth > r.max_depth { fail Stop { kind: .TooDeep { max: r.max_depth }, at: place.start } }
+    let id = add_node(mut r, mut store, s, parent, name, value_rec(kind, style, 0, place.start, place.end, 0))?
+    note_table(mut store.index, id)
+    id
+}
+
+/// A node that has no key and no parent yet.
+@inline(always)
+priv fn value_rec(kind: Kind, style: Style, flags: u8, start: u64, end: u64, bits: u64) -> Rec {
+    Rec { kind: kind, style: style, flags: flags, key_len: 0, parent: 0, key_at: 0, place: 0, start: start.to_u32(), end: end.to_u32(), bits: bits }
+}
+
+/// Adds `rec` as the last child of `parent`.
+@inline(always)
+priv fn add_node(mut r: Reader, mut store: Store, s: Source, parent: u32, name: Name, rec: Rec) -> u32 fails { Stop } {
+    let id = store.nodes.len()
+    if id > r.max_nodes { fail Stop { kind: .TooManyNodes { max: r.max_nodes }, at: rec.start.to_u64() } }
+    let up = store.nodes[parent.to_u64()]
+    let count = count_of(up)
+    let node = rec
+    node.flags = rec.flags | name.flags
+    node.key_len = name.len
+    node.key_at = name.at
+    node.parent = parent
+    node.place = count
+    store.nodes.push(node)
+    let first = first_of(up.bits)
+    if count == 0 {
+        first = id.to_u32()
+    } else if has(up, SCATTERED) || first.to_u64() + count.to_u64() != id {
+        first = add_scattered(mut store, up, id.to_u32())
+        store.nodes[parent.to_u64()].flags = up.flags | SCATTERED
+    }
+    store.nodes[parent.to_u64()].bits = two(first, count + 1)
+    if count >= FEW && up.kind == .Table {
+        let key_at = if is_name(name) { name_span(store, name).start } else { rec.start.to_u64() }
+        index_last_child(mut store, s.bytes, parent, key_at)?
+    }
+    id.to_u32()
+}
+
+/// Reads a value that is no array and no inline table.
+@inline(always)
+priv fn read_plain(mut store: Store, s: Source, at: u64, spec: Spec) -> Rec fails { Stop } {
+    let c = byte_at(s.bytes, at)
+    if c == '"' {
+        let end = next_text_stop(s, at + 1)
+        // Without escapes the text of a string is what stands between its quotes.
+        if byte_at(s.bytes, end) == '"' && (end > at + 1 || byte_at(s.bytes, end + 1) != '"') {
+            return value_rec(.Str, .Basic, 0, at, end + 1, two((at + 1).to_u32(), (end - at - 1).to_u32()))
+        }
+    }
+    read_other_plain(mut store, s, at, spec)?
+}
+
+priv fn read_other_plain(mut store: Store, s: Source, at: u64, spec: Spec) -> Rec fails { Stop } {
+    let c = byte_at(s.bytes, at)
+    if c == '"' || c == '\'' {
+        let (text, style) = read_string(mut store, s, at, spec)?
+        return value_rec(.Str, style, if text.stored { TEXT_STORED } else { 0 }, at, text.end, two(text.at, text.len))
+    }
+    if read_short_integer(s.bytes, at) is .Some(rec) { return rec }
+    read_word(mut store, s, at, spec)?
+}
+
+@inline(always)
+priv fn is_word_byte(c: u8) -> bool { is_bare_byte(c) || c == '+' || c == '.' || c == ':' }
+
+/// Reads a whole number of up to 18 digits, which always fits. Answers nothing for every other form.
+@inline(always)
+priv fn read_short_integer(b: [u8], start: u64) -> Option<Rec> {
+    let (end, value): (u64, u64) = (start, 0)
+    while is_digit(byte_at(b, end)) && end - start < 18 {
+        value = value * 10 + (b[end] - '0').to_u64()
+        end += 1
+    }
+    if end == start || is_word_byte(byte_at(b, end)) || (b[start] == '0' && end > start + 1) { return .None }
+    .Some(value_rec(.Int, .Plain, 0, start, end, value))
+}
+
+priv fn datetime_end(b: [u8], start: u64, end: u64, spec: Spec) -> Option<u64> {
+    let (_, stop) = take_datetime(b, start, spec)?
+    if stop < end || is_word_byte(byte_at(b, stop)) { return .None }
+    .Some(stop)
+}
+
+/// Reads a boolean, a number, a date or a time.
+priv fn read_word(mut store: Store, s: Source, start: u64, spec: Spec) -> Rec fails { Stop } {
+    let b = s.bytes
+    let end = start
+    while is_word_byte(byte_at(b, end)) { end += 1 }
+    if end == start { fail Stop { kind: .Expected { what: .Value }, at: start } }
+    let word = b[start..end]
+    if std.bytes.eq(word, "true") { return value_rec(.Bool, .Plain, 0, start, end, 1) }
+    if std.bytes.eq(word, "false") { return value_rec(.Bool, .Plain, 0, start, end, 0) }
+    let c = b[start]
+    // `100e-1` has a dash at the same place, but is a number.
+    let dated = word.len() > 4 && word[4] == '-' && is_digit(c) && is_digit(word[1]) && is_digit(word[2]) && is_digit(word[3])
+    let timed = word.len() > 2 && is_digit(c) && word[2] == ':'
+    if dated || timed {
+        let .Some(stop) = datetime_end(b, start, end, spec) else {
+            let newer = spec == .V1_0 && datetime_end(b, start, end, .V1_1).is_some()
+            fail Stop { kind: if newer { .NeedsNewerSpec } else { .BadDateTime }, at: start }
+        }
+        return value_rec(.DateTime, .Plain, 0, start, stop, 0)
+    }
+    if !is_digit(c) && c != '+' && c != '-' && c != 'i' && c != 'n' {
+        fail Stop { kind: .Expected { what: .Value }, at: start }
+    }
+    let (kind, style, bits) = take_number(word, mut store.text) catch { kind => fail Stop { kind: kind, at: start } }
+    value_rec(kind, style, 0, start, end, bits)
+}

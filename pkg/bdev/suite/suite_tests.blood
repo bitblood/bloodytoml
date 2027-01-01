@@ -1,0 +1,9 @@
+namespace bloodytoml_suite
+
+test "every text of the official suite is read or refused as it should be" {
+    let all = cases()
+    let wrong = ""
+    for c in all { wrong.push(c.check()) }
+    assert wrong == ""
+    assert all.len() == 785
+}

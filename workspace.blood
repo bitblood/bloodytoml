@@ -1,0 +1,8 @@
+Workspace {
+    members: [
+        "pkg/*"
+        "pkg/bdev/suite"
+        "pkg/bdev/rules"
+        "pkg/bdev/bench/*"
+    ]
+}

@@ -1,0 +1,121 @@
+/// The official TOML test suite as data.
+namespace bloodytoml_suite
+
+/// The versions of TOML a case is meant for.
+@derive(Copy, Eq)
+pub enum Specs { Both, Old, New }
+
+/// One text of the suite, and what a reader has to find in it.
+pub struct Case {
+    pub name: str
+    pub specs: Specs
+    pub text: Vec<u8>
+    /// Everything in it, see [[plain]]. Nothing when the text must be refused.
+    pub want: Option<str>
+}
+
+priv fn good(name: str, specs: Specs, text: [u8], want: str) -> Case {
+    Case { name: name.clone(), specs: specs, text: text.to_vec(), want: .Some(want.clone()) }
+}
+
+priv fn bad(name: str, specs: Specs, text: [u8]) -> Case {
+    Case { name: name.clone(), specs: specs, text: text.to_vec(), want: .None }
+}
+
+/// The versions of TOML in which the case has to come out like this.
+pub fn Case.versions(c: Case) -> Vec<bloodytoml.Spec> {
+    match c.specs {
+        .Both => [.V1_0, .V1_1]
+        .Old => [.V1_0]
+        .New => [.V1_1]
+    }
+}
+
+/// Reads the text once for every version. Answers what went wrong, one line each.
+pub fn Case.check(c: Case) -> str {
+    let out = ""
+    for spec in c.versions() {
+        match try bloodytoml.parse(c.text, spec: spec) {
+            .Err(e) => if c.want.is_some() { out.push("${c.name} as ${spec}: ${e}\n") }
+            .Ok(doc) => {
+                let got = plain(doc.root())
+                if c.want is .Some(want) {
+                    if got != want { out.push("${c.name} as ${spec}: got ${got}, want ${want}\n") }
+                } else {
+                    out.push("${c.name} as ${spec}: accepted as ${got}\n")
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Everything under a node as one line, with the keys of a table in the order of their bytes.
+pub fn plain(node: bloodytoml.Node) -> str {
+    let out = std.bytes.Bytes.new()
+    push_plain(mut out, node)
+    std.text.from_utf8_lossy(out)
+}
+
+priv fn push_plain(mut out: std.bytes.Bytes, node: bloodytoml.Node) {
+    match node.kind() {
+        .Str => push_quoted(mut out, node.as_str() ?? "")
+        .Int => out.push_str("integer:${node.as_i64() ?? 0}")
+        .Bool => out.push_str("bool:${node.as_bool() ?? false}")
+        .Float => {
+            let value = node.as_f64() ?? 0.0
+            if value.is_nan() { out.push_str("float:nan") } else { out.push_str("float:${std.f64.to_bits(value)}") }
+        }
+        .DateTime => if node.as_datetime() is .Some(d) {
+            let day = d.date().is_some()
+            let clock = d.time().is_some()
+            let kind = if d.offset().is_some() {
+                "datetime"
+            } else if day && clock {
+                "datetime-local"
+            } else if day {
+                "date-local"
+            } else {
+                "time-local"
+            }
+            out.push_str("${kind}:${d}")
+        }
+        .Array => {
+            out.push_str("[")
+            for i in 0..node.len() {
+                if i > 0 { out.push_str(",") }
+                if node.at(i) is .Some(child) { push_plain(mut out, child) }
+            }
+            out.push_str("]")
+        }
+        .Table => {
+            let keys: Vec<str> = []
+            for i in 0..node.len() { if node.at(i) is .Some(child) { keys.push(child.key() ?? "") } }
+            keys.sort()
+            out.push_str("{")
+            for i in 0..keys.len() {
+                if i > 0 { out.push_str(",") }
+                push_quoted(mut out, keys[i])
+                out.push_str(":")
+                if node.get(keys[i]) is .Some(child) { push_plain(mut out, child) }
+            }
+            out.push_str("}")
+        }
+    }
+}
+
+priv fn push_quoted(mut out: std.bytes.Bytes, text: [u8]) {
+    out.push_byte('"')
+    for i in 0..text.len() {
+        let c = text[i]
+        if c >= 32 && c < 127 && c != '"' && c != '\\' {
+            out.push_byte(c)
+        } else {
+            let digits: [u8] = "0123456789abcdef"
+            out.push_str("\\x")
+            out.push_byte(digits[(c >> 4).to_u64()])
+            out.push_byte(digits[(c & 15).to_u64()])
+        }
+    }
+    out.push_byte('"')
+}

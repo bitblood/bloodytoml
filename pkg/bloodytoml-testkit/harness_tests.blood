@@ -1,0 +1,62 @@
+namespace bloodytoml_testkit
+
+test "harness constructors set matching parse and format specs" {
+    let h11 = harness()
+    assert h11.options.spec == .V1_1
+    assert h11.format_options.spec == .V1_1
+    assert h11 == harness_v1_1()
+
+    let h10 = harness_v1_0()
+    assert h10.options.spec == .V1_0
+    assert h10.format_options.spec == .V1_0
+}
+
+test "harness builders propagate limits and preserve unmodified fields" {
+    let base = harness_v1_0()
+    let limited = base.with_limits(512, 8, 64)
+    assert limited.options.spec == .V1_0
+    assert limited.options.max_input_bytes == 512
+    assert limited.options.max_depth == 8
+    assert limited.options.max_nodes == 64
+    assert limited.format_options.max_input_bytes == 512
+    assert limited.format_options.max_depth == 8
+    assert limited.format_options.max_nodes == 64
+    assert base.options.max_depth == 128
+
+    let seeded = limited.with_hash_seed(42)
+    assert seeded.options.hash_seed == 42
+    assert seeded.format_options.hash_seed == 42
+    assert seeded.options.max_depth == 8
+
+    let with_emit = Harness {
+        emit_options: bloodytoml.EmitOptions { width: 60, indent: 2, multiline_strings: true },
+        ..seeded
+    }
+    assert with_emit.emit_options.width == 60
+    assert with_emit.emit_options.indent == 2
+    assert with_emit.emit_options.multiline_strings
+    assert with_emit.options.hash_seed == 42
+
+    let with_fmt = Harness {
+        format_options: bloodytoml.FormatOptions { sort_keys: true, ..with_emit.format_options },
+        ..with_emit
+    }
+    assert with_fmt.format_options.sort_keys
+    assert with_fmt.emit_options.width == 60
+}
+
+test "harness convenience operations delegate with configured options" {
+    let h = harness_v1_1()
+    let doc = h.parse(server_config())?
+    assert doc.root().need_u64("server.port")? == 8080
+
+    let editor = h.open_editor(commented_document())?
+    assert editor.root().need_str("app.name")? == "bloodytoml"
+
+    let formatted = h.format("b=2\na=1\n")?
+    assert formatted == "b = 2\na = 1\n"
+
+    let emitted = h.emit(table_builder_sample())
+    let reparsed = h.parse(emitted)?
+    assert reparsed.to_table() == table_builder_sample()
+}

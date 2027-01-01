@@ -1,0 +1,273 @@
+namespace bloodytoml
+
+@derive(std.Json, Eq)
+priv enum Figure {
+    Dot
+    Circle { radius: f64 }
+    Box { size: Vec<u8>, name: str = "box" }
+}
+
+@derive(std.Json, Eq)
+priv struct Server {
+    priv host: str
+    priv port: u16 = 8080
+    priv tags: Vec<str> = []
+    priv since: Option<DateTime>
+    priv shape: Option<Figure>
+}
+
+@derive(std.Json, Eq)
+priv struct Config {
+    priv title: str
+    priv server: Vec<Server> = []
+    priv limits: Map<str, f64> = Map.new()
+    priv main: Option<Server>
+    priv extra: Option<Value>
+}
+
+test "decode reads a text into a type of your own" {
+    let text = "title = 'x' # comment\nextra = [1979-05-27, inf, '1979-05-27']\nunknown = [[inf]]\nlimits = { a = 1, \"b c\" = -0.5 }\n[main]\nhost = 'm'\nsince = 1979-05-27 07:32Z\nshape.Circle.radius = 2\n[[server]]\nhost = 'a'\nport = 0x50\ntags = [\n  'one', # first\n  \"\\u0032\",\n]\nshape = 'Dot'\n[[server]]\nhost = 'b'\nshape = { Box = { size = [1, 2] } }\n"
+    let config = decode<Config>(text)?
+    assert config.title == "x" && config.server.len() == 2
+    assert config.server[0] == Server { host: "a", port: 80, tags: ["one", "2"], since: .None, shape: .Some(.Dot) }
+    assert config.server[1].shape == .Some(.Box { size: [1, 2], name: "box" }) && config.server[1].port == 8080
+    let .Some(main) = config.main else { fail std.NotFound {} }
+    assert main.since == DateTime.parse("1979-05-27T07:32:00Z") && main.shape == .Some(.Circle { radius: 2.0 })
+    assert config.limits.get_view("a") is .Some(a) && a == 1.0
+    let .Some(extra) = config.extra else { fail std.NotFound {} }
+    assert "${extra}" == "[1979-05-27, inf, \"1979-05-27\"]"
+
+    let bytes: [u8] = text
+    assert decode<Config>(bytes)? == config
+    let doc = parse(text)?
+    assert doc.decode<Config>()? == config
+    let .Some(tags) = doc.root().find("server[0].tags")? else { fail std.NotFound {} }
+    assert tags.decode<Vec<str>>()? == ["one", "2"]
+    assert doc.root().need("server[0].port")?.decode<u8>()? == 80
+}
+
+priv fn config_error(text: str) -> str { message_of(try decode<Config>(text)) }
+
+test "decode says what is wrong and where in the text" {
+    // The text itself.
+    assert config_error("title = 'x'\ntitle = 'y'\n") == "line 2, column 1: `title`: the key is there twice, first on line 1"
+    // Something is missing.
+    assert config_error("# nothing\n") == "line 1, column 1: `title`: missing, expected a string"
+    assert config_error("title = 'x'\n\n[[server]]\nhost = 'a'\n\n[[server]]\nport = 1\n")
+        == "line 6, column 1: `server[1].host`: missing, expected a string"
+    assert config_error("title = 'x'\nserver = [\n  { host = 'a' },\n  { 'port' = 1 },\n]\n")
+        == "line 4, column 3: `server[1].host`: missing, expected a string"
+    // Another kind of value.
+    assert config_error("title = 5") == "line 1, column 9: `title`: expected a string, found an integer"
+    assert config_error("title = ''\nserver = {}") == "line 2, column 10: `server`: expected an array, found a table"
+    assert config_error("title = ''\nserver = [1]") == "line 2, column 11: `server[0]`: expected `Server`, found an integer"
+    assert config_error("title = ''\nlimits = 1.5") == "line 2, column 10: `limits`: expected a table, found a float"
+    assert config_error("title = ''\nlimits.\"é.x\" = 'y'") == "line 2, column 16: `limits.\"é.x\"`: expected a number, found a string"
+    assert config_error("title = ''\n[main]\nhost = ''\nsince = ''") == "line 4, column 9: `main.since`: expected a date or time, found a string"
+    assert config_error("title = ''\n[main]\nhost = ''\nsince = '2025-12-18'") == "line 4, column 9: `main.since`: expected a date or time, found a string"
+    assert config_error("title = ''\n[main]\nhost = ''\nsince = \"\\u0032025-12-18\"") == "line 4, column 9: `main.since`: expected a date or time, found a string"
+    assert config_error("title = ''\n[main]\nhost = ''\ntags = [ 'a', true ]") == "line 4, column 15: `main.tags[1]`: expected a string, found a boolean"
+}
+
+@derive(Copy, std.Json, Eq)
+priv struct PairHolder {
+    priv pair: (i64, i64)
+}
+
+test "decode explains tuple length mismatches as arrays, not tables" {
+    assert decode<PairHolder>("pair = [1, 2]")? == PairHolder { pair: (1, 2) }
+    assert message_of(try decode<PairHolder>("pair = []")) == "line 1, column 8: `pair`: expected more elements, found an array of 0"
+    assert message_of(try decode<PairHolder>("pair = [1]")) == "line 1, column 8: `pair`: expected more elements, found an array of 1"
+    assert message_of(try decode<PairHolder>("pair = [1, 2, 3]")) == "line 1, column 8: `pair`: expected fewer elements, found an array of 3"
+}
+
+test "decode rejects plain TOML strings for DateTime even at root" {
+    let doc = parse("d = '2025-12-18'\nt = 2025-12-18\n")?
+    assert doc.root().need("t")?.decode<DateTime>()? == (DateTime.parse("2025-12-18") ?? fail std.NotFound {})
+    assert message_of(try doc.root().need("d")?.decode<DateTime>()) == "line 1, column 5: `d`: expected a date or time, found a string"
+}
+
+test "decode refuses a number that would change" {
+    let main = "title = ''\n[main]\nhost = ''\n"
+    assert config_error("${main}port = 70_000") == "line 4, column 8: `main.port`: expected an integer from 0 to 65535, found 70_000"
+    assert config_error("${main}port = -1") == "line 4, column 8: `main.port`: expected an integer from 0 to 65535, found -1"
+    assert config_error("${main}port = 80.0") == "line 4, column 8: `main.port`: expected an integer from 0 to 65535, found a float"
+    assert config_error("title = ''\nlimits = { a = 1, b = -inf }") == "line 2, column 23: `limits.b`: expected a finite number, found -inf"
+    assert config_error("title = ''\nlimits = { b = nan }") == "line 2, column 16: `limits.b`: expected a finite number, found nan"
+    assert config_error("title = inf") == "line 1, column 9: `title`: expected a string, found a float"
+    assert message_of(try decode<Map<str, f32>>("a = 1e40")) == "line 1, column 5: `a`: expected a number of 32 bits, found 1e40"
+    assert message_of(try decode<Map<str, i8>>("a = 128")) == "line 1, column 5: `a`: expected an integer from -128 to 127, found 128"
+    assert message_of(try decode<Map<str, u64>>("a = -5")) == "line 1, column 5: `a`: expected an integer that is not negative, found -5"
+}
+
+test "decode names a variant that does not fit" {
+    let main = "title = ''\n[main]\nhost = ''\n"
+    assert config_error("${main}shape = 'Round'") == "line 4, column 9: `main.shape`: expected `Figure`, found a string"
+    assert config_error("${main}shape = 1979-05-27") == "line 4, column 9: `main.shape`: expected `Figure`, found a date or time"
+    assert config_error("${main}shape.Circle.radius = 'x'") == "line 4, column 23: `main.shape.Circle.radius`: expected a number, found a string"
+    assert config_error("${main}shape.Box.size = [1, 300]")
+        == "line 4, column 22: `main.shape.Box.size[1]`: expected an integer from 0 to 255, found 300"
+    assert config_error("${main}shape = { Circle = { radius = 1 }, Dot = 1 }")
+        == "line 4, column 9: `main.shape`: expected a table with one key, found one with 2"
+    assert config_error("${main}shape = {}") == "line 4, column 9: `main.shape`: expected a table with one key, found one with 0"
+}
+
+@derive(std.Json, Eq)
+@std.Json(deny_unknown_fields)
+priv struct Strict { priv name: str, priv inner: Option<Strict2> }
+
+@derive(std.Json, Copy, Eq)
+@std.Json(deny_unknown_fields)
+priv struct Strict2 { priv x: u8 = 0 }
+
+test "an unknown key fails when the type wants it, and is skipped when not" {
+    assert decode<Server>("host = ''\nprot = 1")? == Server { host: "", since: .None, shape: .None }
+    assert message_of(try decode<Strict>("name = ''\n nam = 1")) == "line 2, column 2: `nam`: expected a known key, found `nam`"
+    assert message_of(try decode<Strict>("name = ''\ninner = { x = 1, \"y z\" = [] }"))
+        == "line 2, column 18: `inner.\"y z\"`: expected a known key, found `\"y z\"`"
+    assert message_of(try decode<Strict>("name = ''\n[inner.y.z]")) == "line 2, column 8: `inner.y`: expected a known key, found `y`"
+}
+
+test "a node further in is named from the root" {
+    let doc = parse("[a]\nb = [1, 'x']")?
+    let b = doc.root().need("a.b")?
+    assert message_of(try b.decode<Vec<i64>>()) == "line 2, column 9: `a.b[1]`: expected an integer, found a string"
+    assert message_of(try b.decode<bool>()) == "line 2, column 5: `a.b`: expected a boolean, found an array"
+    assert message_of(try doc.decode<Vec<i64>>()) == "line 1, column 1: expected an array, found a table"
+}
+
+test "a text that is too deep for a type fails with its place" {
+    let deep = "${std.text.repeat("[", 127)}${std.text.repeat("]", 127)}"
+    assert decode<Map<str, Value>>("a = ${deep}")?.len() == 1
+    assert message_of(try decode<Map<str, Value>>("a = 1\nb = [${deep}]")).starts_with("line 2, column 132: `b[0][0]")
+    let .Err(e) = try decode<Map<str, Value>>("b = [${deep}]") else { fail std.NotFound {} }
+    assert e.kind == .TooDeep { max: 127 }
+}
+
+test "encode writes a type of your own" {
+    let server = Server { host: "a", since: DateTime.parse("1979-05-27"), shape: .Some(.Box { size: [1], name: "b" }) }
+    let config = Config {
+        title: "1979-05-27",
+        server: [server.clone(), Server { host: "b", since: .None, shape: .Some(.Dot) }],
+        main: .Some(move server),
+        extra: .Some(.Float(std.f64.INFINITY)),
+    }
+    let text = lines([
+        "title = \"1979-05-27\"",
+        "server = [",
+        "    { host = \"a\", port = 8080, tags = [], since = 1979-05-27, shape = { Box = { size = [1], name = \"b\" } } },",
+        "    { host = \"b\", port = 8080, tags = [], shape = \"Dot\" },",
+        "]",
+        "limits = {}",
+        "main.host = \"a\"",
+        "main.port = 8080",
+        "main.tags = []",
+        "main.since = 1979-05-27",
+        "main.shape = { Box = { size = [1], name = \"b\" } }",
+        "extra = inf",
+    ])
+    assert encode(config)? == text
+    assert decode<Config>(text)? == config
+    assert encode(config, indent: 0)?.contains("\n{ host = \"b\"")
+}
+
+@derive(std.Json)
+priv struct Hard { priv id: u64, priv list: Vec<Option<u64>> = [], priv rate: f64 = 0.0 }
+
+test "encode refuses what TOML cannot say" {
+    assert encode(Hard { id: 9_223_372_036_854_775_807 })? == "id = 9223372036854775807\nlist = []\nrate = 0.0\n"
+    let .Err(e) = try encode(Hard { id: 9_223_372_036_854_775_808 }) else { fail std.NotFound {} }
+    assert e == EncodeError { kind: .NumberTooLarge, key: "id" }
+    let .Err(e) = try encode(Hard { id: 1, list: [.Some(1), .None] }) else { fail std.NotFound {} }
+    assert e == EncodeError { kind: .Null, key: "list[1]" }
+    let list: Vec<u64> = [1]
+    let .Err(e) = try encode(list) else { fail std.NotFound {} }
+    assert e == EncodeError { kind: .NotATable, key: "" }
+    assert (try encode("x")) is .Err(EncodeError { kind: .NotATable, .. })
+    assert (try encode(Figure.Dot)) is .Err(EncodeError { kind: .NotATable, .. })
+    // `std.json` writes a float that is not finite like a value that is not there.
+    assert encode(Hard { id: 1, rate: std.f64.NAN })? == "id = 1\nlist = []\n"
+}
+
+test "a value of a type of your own" {
+    let v = Value.of(Server { host: "a", since: DateTime.parse("07:32:00"), shape: .Some(.Dot) })?
+    assert "${v}" == "{ host = \"a\", port = 8080, tags = [], since = 07:32:00, shape = \"Dot\" }"
+    assert Value.of(5u8)? == .Int(5) && Value.of("x")? == .Str("x")
+    assert Value.of(Value.Float(-std.f64.NAN))? == .Float(-std.f64.NAN)
+    assert (try Value.of(Option<u8>.None)) is .Err(EncodeError { kind: .Null, .. })
+}
+
+/// Fields of every type there is.
+@derive(std.Json, Eq)
+priv struct Every {
+    priv a: i8
+    priv b: i16
+    priv c: i32
+    priv d: i64
+    priv e: u8
+    priv f: u16
+    priv g: u32
+    priv h: u64
+    priv i: f32
+    priv j: f64
+    priv k: bool
+    priv l: str
+    priv m: Option<str>
+    priv n: Vec<Vec<i64>>
+    priv o: Map<str, Value>
+    priv p: Option<DateTime>
+    priv q: Vec<Figure>
+    priv r: Vec<Every>
+    priv s: Value
+}
+
+priv fn shape_from_tape(mut t: std.Tape) -> Figure {
+    match t.pick(3) {
+        0 => .Dot
+        1 => .Circle { radius: finite_from_tape(mut t) }
+        _ => .Box { size: [t.pick(256).to_u8() for _ in 0..t.pick(4)], name: text_from_tape(mut t) }
+    }
+}
+
+priv fn finite_from_tape(mut t: std.Tape) -> f64 {
+    let number = float_from_tape(mut t)
+    if number.is_finite() { number } else { 0.5 }
+}
+
+priv fn every_from_tape(mut t: std.Tape, depth: u64) -> Every {
+    let map: Map<str, Value> = Map.new()
+    for _ in 0..t.pick(4) { map.insert(key_from_tape(mut t), value_from_tape(mut t, 2)) }
+    Every {
+        a: t.int_span(-128, 127).to_i8(),
+        b: t.int_span(-32_768, 32_767).to_i16(),
+        c: t.int_span(-2_147_483_648, 2_147_483_647).to_i32(),
+        d: int_from_tape(mut t),
+        e: t.pick(256).to_u8(),
+        f: t.pick(65_536).to_u16(),
+        g: t.pick(4_294_967_296).to_u32(),
+        h: t.pick_any() >> 1,
+        i: t.int_span(-1_000, 1_000).to_f32() / 7.0,
+        j: finite_from_tape(mut t),
+        k: t.bool(),
+        l: text_from_tape(mut t),
+        m: if t.bool() { .Some(text_from_tape(mut t)) } else { .None },
+        n: [[int_from_tape(mut t) for _ in 0..t.pick(3)] for _ in 0..t.pick(3)],
+        o: move map,
+        p: DateTime.parse(moment_text_from_tape(mut t)),
+        q: [shape_from_tape(mut t) for _ in 0..t.pick(3)],
+        r: if depth == 0 { [] } else { [every_from_tape(mut t, depth - 1) for _ in 0..t.pick(3)] },
+        s: value_from_tape(mut t, 3),
+    }
+}
+
+test "what encode writes, decode reads back" (seed: u64) {
+    let t = std.tape.fresh(seed)
+    let every = every_from_tape(mut t, 2)
+    let text = encode(every, options_from_tape(mut t))?
+    assert decode<Every>(text)? == every
+    assert decode<Every>(text, spec: .V1_0)? == every
+    // One document read as values in two ways.
+    let doc = parse(text)?
+    assert doc.decode<Value>()? == doc.root().to_value()
+    assert Value.of(every)? == doc.root().to_value()
+}

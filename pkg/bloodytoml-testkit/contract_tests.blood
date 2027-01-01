@@ -1,0 +1,102 @@
+namespace bloodytoml_testkit
+
+test "full document contract holds on standard, CRLF, and tricky fixtures" {
+    check_full_document_contract(server_config())
+    check_full_document_contract(commented_document())
+    check_full_document_contract(crlf_commented_document())
+    check_full_document_contract(all_scalar_types())
+    check_full_document_contract(tricky_edge_cases())
+}
+
+test "format preserves comments and CRLF line endings" {
+    let h = harness_v1_1()
+    let formatted = h.assert_format_stable(commented_document())
+    assert formatted.contains("# Top-level comment")
+    assert formatted.contains("# Name of the package")
+    assert formatted.contains("# inline comment")
+    assert formatted.contains("# Primary format")
+    assert formatted.contains("# keep me")
+    assert formatted.contains("# Runtime tuning")
+    assert formatted.contains("# default cap")
+    assert formatted.contains("# enforce 1.0 rules")
+    assert formatted.contains("# Trailing comment")
+
+    let crlf_fmt = h.assert_format_stable(crlf_commented_document())
+    assert crlf_fmt.contains("\r\n")
+    assert crlf_fmt.contains("# CRLF header")
+    assert crlf_fmt.contains("# loopback")
+}
+
+test "edit preserves comments, CRLF, and untouched lines" {
+    let h = harness_v1_1()
+    let _ = h.assert_edit_preserves(
+        commented_document(),
+        { mut e => try e.set("app.limits.max_bytes", .Int { value: 131_072 }) },
+        "app.limits.max_bytes",
+        .Int { value: 131_072 },
+        [
+            "# Top-level comment",
+            "# Name of the package",
+            "name = \"bloodytoml\" # inline comment",
+            "# Primary format",
+            "# keep me",
+            "# Runtime tuning",
+            "# default cap",
+            "# Trailing comment",
+        ],
+    )
+
+    let edited_crlf = h.assert_edit_preserves(
+        crlf_commented_document(),
+        { mut e => try e.set("service.port", .Int { value: 9090 }) },
+        "service.port",
+        .Int { value: 9090 },
+        ["# CRLF header\r\n", "# loopback\r\n"],
+    )
+    assert edited_crlf.contains("port = 9090\r\n")
+}
+
+test "resource limits reject oversized input, depth, and node counts cleanly" {
+    let h_bytes = harness_v1_1().with_max_input_bytes(8)
+    let _ = h_bytes.assert_parse_error("a = \"123456789\"\n", .InputTooLarge { max: 8 })
+
+    let h_depth = harness_v1_1().with_max_depth(2)
+    let _ = h_depth.assert_parse_error("a = [[[1]]]\n", .TooDeep { max: 2 })
+
+    let h_nodes = harness_v1_1().with_max_nodes(3)
+    let _ = h_nodes.assert_parse_error("a = [1, 2, 3, 4]\n", .TooManyNodes { max: 3 })
+}
+
+test "reader agreement holds on both valid and malformed inputs" {
+    let cases = malformed_cases()
+    for i in 0..cases.len() {
+        let (_, text, _) = cases[i]
+        check_reader_agreement(text)
+    }
+
+    let v11 = v1_1_only_samples()
+    for i in 0..v11.len() {
+        let (_, text) = v11[i]
+        check_reader_agreement(text, bloodytoml.Options { spec: .V1_1 })
+        check_reader_agreement(text, bloodytoml.Options { spec: .V1_0 })
+    }
+}
+
+test "failed edit contract leaves original bytes untouched" {
+    let src = commented_document()
+    check_failed_edit_unchanged(
+        src,
+        { mut e => try e.set("app.name.nested", .Int { value: 1 }) },
+        .NotATable,
+    )
+    check_failed_edit_unchanged(
+        src,
+        { mut e => try e.push("app.name", .Int { value: 1 }) },
+        .NotAnArray,
+    )
+    check_failed_edit_unchanged(
+        src,
+        { mut e => try e.set_comment("app.name", "line1\nline2") },
+        .BadComment,
+    )
+}

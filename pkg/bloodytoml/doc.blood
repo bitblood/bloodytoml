@@ -1,0 +1,382 @@
+namespace bloodytoml
+
+/// What a node holds.
+@derive(Copy, Eq, Show)
+pub enum Kind { Str, Int, Float, Bool, DateTime, Array, Table }
+
+/// How a node was written.
+@derive(Copy, Eq, Show)
+pub enum Style {
+    /// A number, a boolean, a date or time.
+    Plain
+    /// `"text"`
+    Basic
+    /// `'text'`
+    Literal
+    /// `"""text"""`
+    MultilineBasic
+    /// `'''text'''`
+    MultilineLiteral
+    /// `0xff`
+    Hex
+    /// `0o17`
+    Octal
+    /// `0b11`
+    Binary
+    /// `[1, 2]` or `{ a = 1 }`
+    Inline
+    /// `[a]`, an element of `[[a]]`, or the array these elements make. Also the document itself.
+    Header
+    /// `a` in `a.b = 1`
+    Dotted
+    /// `a` in `[a.b]` while there is no `[a]`
+    Implicit
+}
+
+/// A place in the text, in bytes from its start. `end` is the first byte after it.
+@derive(Copy, Eq, Show)
+pub struct Span {
+    pub start: u64
+    pub end: u64
+}
+
+/// A line and column, both counted from 1. The column counts characters.
+@derive(Copy, Eq, Show)
+pub struct Place {
+    pub line: u64
+    pub column: u64
+}
+
+/// One value, array or table as the reader keeps it, in the order of the text. It has 32 bytes, so
+/// a cache line holds two or more.
+@derive(Copy)
+priv struct Rec {
+    priv kind: Kind
+    priv style: Style
+    /// Any of the four constants below.
+    priv flags: u8
+    /// Length of the key, or 255 for every longer one.
+    priv key_len: u8
+    /// The table or array around it. The root is its own parent.
+    priv parent: u32
+    /// Where the key starts in the text. For a [[KEY_STORED]] one where it ends in `Doc.text`.
+    priv key_at: u32
+    /// Its place among the children of its parent.
+    priv place: u32
+    /// Source of the value.
+    priv start: u32
+    priv end: u32
+    /// Bits of an integer, a float or a boolean. Otherwise two numbers, see [[two]]: position and
+    /// length of a string, or the first child and how many there are.
+    priv bits: u64
+}
+
+/// The key has quotes.
+priv const KEY_QUOTED: u8 = 1
+
+/// The key had escapes or is longer than 254 bytes. It lies in `Doc.text`, see `store_key`.
+priv const KEY_STORED: u8 = 2
+
+/// The string had escapes and lies in `Doc.text`.
+priv const TEXT_STORED: u8 = 4
+
+/// The numbers of the children do not follow each other. So `Doc.slots` lists them, and the first of
+/// the two numbers in `bits` is the place of that list.
+priv const SCATTERED: u8 = 8
+
+/// Two small numbers in one large one.
+@inline(always)
+priv fn two(first: u32, second: u32) -> u64 { first.to_u64() | (second.to_u64() << 32) }
+
+@inline(always)
+priv fn first_of(bits: u64) -> u32 { (bits & 0xFFFF_FFFF).to_u32() }
+
+@inline(always)
+priv fn second_of(bits: u64) -> u32 { (bits >> 32).to_u32() }
+
+@inline(always)
+priv fn has(rec: Rec, flag: u8) -> bool { rec.flags & flag != 0 }
+
+/// Elements of an array or keys of a table. Means nothing for other kinds.
+@inline(always)
+priv fn count_of(rec: Rec) -> u32 { second_of(rec.bits) }
+
+/// Arena storage shared by [[Doc]] and [[Scratch]].
+priv struct Store {
+    /// Keys and strings that had escapes, and long keys.
+    priv text: Vec<u8>
+    /// Never empty: the first one is the document itself.
+    priv nodes: Vec<Rec>
+    /// Lists of children for all [[SCATTERED]] arrays and tables, see `add_scattered`.
+    priv slots: Vec<u32>
+    priv index: Index
+    priv marks: Marks
+}
+
+priv fn new_store() -> Store {
+    let nodes = Vec.with_capacity<Rec>(16)
+    nodes.push(root_rec())
+    Store { text: [], nodes: move nodes, slots: [], index: new_child_index(), marks: Marks { key_ends: [], text_stops: [] } }
+}
+
+/// A TOML text that was read. Keeps its memory when it reads the next one, see [[Doc.parse_into]].
+@sealed
+pub struct Doc {
+    /// Its own copy of the text.
+    priv src: Vec<u8>
+    priv store: Store
+}
+
+/// Reusable storage for zero-copy reading via [[Scratch.parse_view]].
+@sealed
+pub struct Scratch {
+    priv store: Store
+}
+
+/// One value, array or table of a [[Doc]] or [[Scratch.parse_view]]. Copying it is free.
+@sealed
+@derive(Copy)
+pub struct Node {
+    priv store: view Store
+    priv src: [u8]
+    priv id: u32
+}
+
+/// A document without any key.
+pub fn Doc.new() -> Doc { Doc { src: [], store: new_store() } }
+
+/// Forgets the text but keeps the memory for the next one.
+pub fn Doc.reset(mut doc: Doc) {
+    doc.src.clear()
+    clear_nodes(mut doc.store)
+}
+
+/// Empty reusable storage for [[Scratch.parse_view]].
+pub fn Scratch.new() -> Scratch { Scratch { store: new_store() } }
+
+/// Forgets the parsed nodes but keeps the memory for the next [[Scratch.parse_view]].
+pub fn Scratch.reset(mut s: Scratch) { clear_nodes(mut s.store) }
+
+priv fn clear_nodes(mut store: Store) {
+    store.text.clear()
+    store.nodes.clear()
+    store.nodes.push(root_rec())
+    store.slots.clear()
+    store.index.size = 0
+    store.index.used = 0
+}
+
+priv fn root_rec() -> Rec {
+    Rec { kind: .Table, style: .Header, flags: 0, key_len: 0, parent: 0, key_at: 0, place: 0, start: 0, end: 0, bits: 0 }
+}
+
+/// The table with everything in it.
+pub fn Doc.root(doc: Doc) -> Node from { doc } { Node { store: doc.store, src: doc.src.view_of(), id: 0 } }
+
+/// How many nodes there are, the root included. Their numbers follow the order of the text.
+pub fn Doc.node_count(doc: Doc) -> u64 { doc.store.nodes.len() }
+
+/// Whether there is no key at all.
+pub fn Doc.is_empty(doc: Doc) -> bool { doc.store.nodes.len() == 1 }
+
+/// The text as it was read.
+pub fn Doc.raw(doc: Doc) -> [u8] from { doc } { doc.src.view_of() }
+
+/// Any other node of the same document by its number.
+pub fn Node.node(n: Node, id: u64) -> Option<Node> from { n } {
+    if id < n.store.nodes.len() { .Some(Node { store: n.store, src: n.src, id: id.to_u32() }) } else { .None }
+}
+
+/// The number of this node, from 0 for the root up to [[Doc.node_count]].
+pub fn Node.id(n: Node) -> u64 { n.id.to_u64() }
+
+priv fn Node.rec(n: Node) -> view Rec from { n } { n.store.nodes[n.id.to_u64()] }
+
+pub fn Node.kind(n: Node) -> Kind { n.rec().kind }
+
+pub fn Node.style(n: Node) -> Style { n.rec().style }
+
+pub fn Node.is_str(n: Node) -> bool { n.rec().kind == .Str }
+
+pub fn Node.is_int(n: Node) -> bool { n.rec().kind == .Int }
+
+pub fn Node.is_float(n: Node) -> bool { n.rec().kind == .Float }
+
+pub fn Node.is_bool(n: Node) -> bool { n.rec().kind == .Bool }
+
+pub fn Node.is_datetime(n: Node) -> bool { n.rec().kind == .DateTime }
+
+pub fn Node.is_array(n: Node) -> bool { n.rec().kind == .Array }
+
+pub fn Node.is_table(n: Node) -> bool { n.rec().kind == .Table }
+
+/// Elements of an array or keys of a table. 0 for everything else.
+pub fn Node.len(n: Node) -> u64 {
+    match n.rec().kind {
+        .Array | .Table => count_of(n.rec()).to_u64()
+        .Str | .Int | .Float | .Bool | .DateTime => 0
+    }
+}
+
+/// The element of an array, or the value of a table's key, by its place in the text.
+pub fn Node.at(n: Node, index: u64 = 0) -> Option<Node> from { n } {
+    if index >= n.len() { return .None }
+    .Some(Node { store: n.store, src: n.src, id: child_at(n.store, n.rec(), index) })
+}
+
+/// Number of the child at `index`, which must be less than their count.
+@inline(always)
+priv fn child_at(store: Store, rec: Rec, index: u64) -> u32 {
+    let place = first_of(rec.bits).to_u64() + index
+    if has(rec, SCATTERED) { store.slots[place] } else { place.to_u32() }
+}
+
+/// Makes `id` the next child of `rec`, whose children do not follow each other. Answers the place of
+/// their list.
+///
+/// A list has room for 4, 8, 16 or more. One that is full moves to the end of `slots` and gets twice
+/// the room, so a child is moved once on average, however many there are.
+priv fn add_scattered(mut store: Store, rec: Rec, id: u32) -> u32 {
+    let count = count_of(rec).to_u64()
+    let first = first_of(rec.bits).to_u64()
+    if has(rec, SCATTERED) && (count < 4 || count & (count - 1) != 0) {
+        store.slots[first + count] = id
+        return first.to_u32()
+    }
+    let place = store.slots.len()
+    for i in 0..count { store.slots.push(child_at(store, rec, i)) }
+    store.slots.push(id)
+    let room: u64 = 4
+    while room <= count { room *= 2 }
+    for _ in count + 1..room { store.slots.push(0) }
+    place.to_u32()
+}
+
+/// The value of `key` in this table. For a name with dots see [[Node.find]].
+pub fn Node.get(n: Node, key: str) -> Option<Node> from { n } {
+    if n.rec().kind != .Table { return .None }
+    let id = lookup(n.store, n.src, n.id, key)?
+    .Some(Node { store: n.store, src: n.src, id: id })
+}
+
+/// The table or array around this node. Nothing for the root.
+pub fn Node.parent(n: Node) -> Option<Node> from { n } {
+    if n.id == 0 { return .None }
+    .Some(Node { store: n.store, src: n.src, id: n.rec().parent })
+}
+
+/// The next element or key around the same table or array.
+pub fn Node.next_sibling(n: Node) -> Option<Node> from { n } {
+    let index = n.index()? + 1
+    let up = n.store.nodes[n.rec().parent.to_u64()]
+    if index >= count_of(up).to_u64() { return .None }
+    .Some(Node { store: n.store, src: n.src, id: child_at(n.store, up, index) })
+}
+
+/// Place of this node among the children of its parent, which are sorted by number.
+pub fn Node.index(n: Node) -> Option<u64> { if n.id == 0 { .None } else { .Some(n.rec().place.to_u64()) } }
+
+/// Bytes of the key this node is stored under. Nothing for the root and for elements of an array.
+pub fn Node.key_bytes(n: Node) -> Option<[u8]> from { n } {
+    if !n.has_key() { return .None }
+    .Some(key_of(n.store, n.src, n.id))
+}
+
+/// The key this node is stored under. Nothing for the root and for elements of an array.
+pub fn Node.key(n: Node) -> Option<str> { .Some(text_of(n.key_bytes()?)) }
+
+pub fn Node.key_is(n: Node, key: str) -> bool {
+    if n.key_bytes() is .Some(bytes) { std.bytes.eq(bytes, key) } else { false }
+}
+
+priv fn Node.has_key(n: Node) -> bool {
+    n.id != 0 && n.store.nodes[n.rec().parent.to_u64()].kind == .Table
+}
+
+priv fn key_of(store: Store, src: [u8], id: u32) -> [u8] from { store, src } {
+    name_bytes(store, src, name_of(store.nodes[id.to_u64()]))
+}
+
+/// The reader checked the whole text before it made any node, so nothing is ever replaced.
+priv fn text_of(bytes: [u8]) -> str { std.text.from_utf8_lossy(bytes) }
+
+/// Full name from the root, such as `server.ports[2]`. A key is quoted where that is needed, so
+/// [[Node.find]] on the root finds this node again.
+pub fn Node.path(n: Node) -> str { path_to(n.store, n.src, n.id) }
+
+/// Where the value stands in the text. For a table of a header this is the header, and for one that
+/// is only part of a longer name that part.
+pub fn Node.span(n: Node) -> Span { Span { start: n.rec().start.to_u64(), end: n.rec().end.to_u64() } }
+
+/// Where the key stands in the text, with its quotes.
+pub fn Node.key_span(n: Node) -> Option<Span> {
+    if !n.has_key() { return .None }
+    .Some(name_span(n.store, name_of(n.rec())))
+}
+
+/// The value as it is written in the text, see [[Node.span]].
+pub fn Node.raw(n: Node) -> [u8] from { n } { n.src[n.rec().start.to_u64()..n.rec().end.to_u64()] }
+
+/// Line and column of the value, for a message to the user.
+pub fn Node.place(n: Node) -> Place { place_at(n.src, n.rec().start.to_u64()) }
+
+/// Counts lines up to `offset`, so it takes longer the later that is.
+pub fn place_at(text: [u8], offset: u64) -> Place {
+    let line: u64 = 1
+    let start: u64 = 0
+    let stop = std.num.min(offset, text.len())
+    for i in 0..stop {
+        if text[i] == '\n' {
+            line += 1
+            start = i + 1
+        }
+    }
+    let column: u64 = 1
+    // A byte that continues a character starts with the bits 10.
+    for i in start..stop { if text[i] & 0xC0 != 0x80 { column += 1 } }
+    Place { line: line, column: column }
+}
+
+/// Bytes of a string. Nothing for other kinds.
+pub fn Node.as_str_bytes(n: Node) -> Option<[u8]> from { n } {
+    if n.rec().kind != .Str { return .None }
+    let from = first_of(n.rec().bits).to_u64()
+    let to = from + second_of(n.rec().bits).to_u64()
+    if has(n.rec(), TEXT_STORED) { .Some(n.store.text.view_of()[from..to]) } else { .Some(n.src[from..to]) }
+}
+
+/// A string. Nothing for other kinds.
+pub fn Node.as_str(n: Node) -> Option<str> { .Some(text_of(n.as_str_bytes()?)) }
+
+pub fn Node.as_bool(n: Node) -> Option<bool> {
+    if n.rec().kind == .Bool { .Some(n.rec().bits == 1) } else { .None }
+}
+
+pub fn Node.as_i64(n: Node) -> Option<i64> {
+    if n.rec().kind == .Int { .Some(n.rec().bits.cast_signed()) } else { .None }
+}
+
+/// An integer that is not negative.
+pub fn Node.as_u64(n: Node) -> Option<u64> {
+    let value = n.as_i64()?
+    if value >= 0 { .Some(value.to_u64()) } else { .None }
+}
+
+/// A float, or an integer that a float can hold exactly.
+pub fn Node.as_f64(n: Node) -> Option<f64> {
+    match n.rec().kind {
+        .Float => .Some(std.f64.from_bits(n.rec().bits))
+        .Int => {
+            let value = n.as_i64()?
+            let exact: i64 = 9_007_199_254_740_992
+            if value >= -exact && value <= exact { .Some(value.to_f64()) } else { .None }
+        }
+        .Str | .Bool | .DateTime | .Array | .Table => .None
+    }
+}
+
+/// A date, a time or both. Nothing for other kinds.
+pub fn Node.as_datetime(n: Node) -> Option<DateTime> {
+    if n.rec().kind != .DateTime { return .None }
+    .Some(take_datetime(n.src, n.rec().start.to_u64(), .V1_1)?.0)
+}

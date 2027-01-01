@@ -1,0 +1,490 @@
+/// Edits on lines: headers, and pairs outside of brackets. Where things go is told in [[Editor.set]].
+namespace bloodytoml
+
+/// How the lines of a section are written.
+@derive(Copy)
+priv struct PairLook {
+    /// The blanks before a header, as a place in the text.
+    priv header: Span
+    /// The blanks before a pair.
+    priv pair: Span
+    /// Whether `=` has no blanks around it.
+    priv tight: bool
+}
+
+priv const NO_BLANKS: Span = Span { start: 0, end: 0 }
+
+/// Looks at the header item and the pair item with these numbers.
+priv fn look_of(o: Outline, header: Option<u64>, pair: Option<u64>) -> PairLook {
+    let above = if header is .Some(at) { indent_span(o.b, o.items[at].start) } else { NO_BLANKS }
+    let .Some(at) = pair else { return PairLook { header: above, pair: above, tight: false } }
+    let item = o.items[at]
+    PairLook { header: above, pair: indent_span(o.b, item.start), tight: is_tight(o.b, node_at(o, item.id)) }
+}
+
+/// Looks at a whole section by the number of its header item, or at the top of the document.
+priv fn look_of_section(o: Outline, header: Option<u64>) -> PairLook {
+    let first = if header is .Some(at) { at + 1 } else { 0 }
+    let has_pair = first < o.items.len() && !o.items[first].header
+    look_of(o, header, if has_pair { .Some(first) } else { .None })
+}
+
+/// Whether the key and the value of a pair have nothing but `=` between them.
+priv fn is_tight(b: [u8], node: Node) -> bool {
+    let from = (node.key_span() ?? node.span()).end
+    std.bytes.eq(b[from..node.span().start], "=")
+}
+
+priv fn push_equals(mut out: std.bytes.Bytes, tight: bool) { out.push_str(if tight { "=" } else { " = " }) }
+
+priv fn push_span(mut out: std.bytes.Bytes, b: [u8], span: Span) { out.push_bytes(b[span.start..span.end]) }
+
+/// Starts the line of a pair.
+priv fn push_pair_line(mut out: std.bytes.Bytes, o: Outline, look: PairLook) {
+    out.push_str(o.newline)
+    push_span(mut out, o.b, look.pair)
+}
+
+/// Writes `[name]`, or `[[name]]` for an element of an array. `keys` go below the table.
+priv fn push_header(mut out: std.bytes.Bytes, table: Node, keys: [str], element: bool) {
+    out.push_str(if element { "[[" } else { "[" })
+    push_keys_below(mut out, table, 0)
+    for i in 0..keys.len() {
+        if i > 0 || table.id() > 0 { out.push_byte('.') }
+        push_key(mut out, keys[i])
+    }
+    out.push_str(if element { "]]" } else { "]" })
+}
+
+/// Writes one line for each key of a table. Its own tables and arrays stand on that line.
+priv fn push_rows(mut out: std.bytes.Bytes, o: Outline, look: PairLook, value: Value) {
+    if value is .Table { table } {
+        for i in 0..table.len() {
+            push_pair_line(mut out, o, look)
+            push_key(mut out, table.entries[i].key)
+            push_equals(mut out, look.tight)
+            push_inline(mut out, table.entries[i].value)
+        }
+    }
+}
+
+/// Writes raw key/value pairs from a parsed inline table literal, preserving raw spellings.
+priv fn push_raw_rows(mut out: std.bytes.Bytes, o: Outline, look: PairLook, raw_doc: Doc, raw_val: Node) {
+    let raw_bytes = raw_doc.raw()
+    let found = brackets_of(raw_bytes, raw_val, [])
+    for i in 0..found.items.len() {
+        push_pair_line(mut out, o, look)
+        out.push_bytes(raw_bytes[found.items[i].start..found.items[i].end])
+    }
+}
+
+priv fn is_table_value(fresh: Fresh) -> bool { if fresh.value is .Some(value) { value is .Table { .. } } else { false } }
+
+/// Whether the value can be written with `[[headers]]`.
+priv fn is_tables_value(fresh: Fresh) -> bool {
+    let .Some(value) = fresh.value else { return false }
+    let .Array { items } = value else { return false }
+    for i in 0..items.len() { if !(items[i] is .Table { .. }) { return false } }
+    !items.is_empty()
+}
+
+/// The items `id` and everything below it have.
+priv fn first_item_within(o: Outline, id: u64) -> u64 {
+    let i: u64 = 0
+    while i < o.items.len() && !is_within(node_at(o, o.items[i].id), id) { i += 1 }
+    i
+}
+
+priv fn last_item_within(o: Outline, id: u64) -> u64 {
+    let i = o.items.len() - 1
+    while i > 0 && !is_within(node_at(o, o.items[i].id), id) { i -= 1 }
+    i
+}
+
+/// The number of the item with the header of a table. Nothing for the document, and for a table that is
+/// only part of longer headers.
+priv fn header_item(o: Outline, table: u64) -> Option<u64> {
+    for i in 0..o.items.len() { if o.items[i].id == table && o.items[i].header { return .Some(i) } }
+    .None
+}
+
+/// The number of the item behind the pairs that stand below header item `at`.
+priv fn section_stop(o: Outline, at: u64) -> u64 {
+    let stop = at
+    while stop < o.items.len() && !o.items[stop].header { stop += 1 }
+    stop
+}
+
+/// The pairs that name a dotted table as part of their key, without those below other headers.
+priv fn is_own_pair(o: Outline, item: Item, table: u64, host: u64) -> bool {
+    if item.header { return false }
+    let node = node_at(o, item.id)
+    is_within(node, table) && host_of(node) == host
+}
+
+priv fn plan_add(o: Outline, table: u64, keys: Vec<str>, fresh: Fresh) -> Vec<Patch> {
+    let node = node_at(o, table)
+    let dotted = node.style() == .Dotted
+    let host = if dotted { host_of(node) } else { table }
+    if node_at(o, host).style() == .Inline { return [add_to_brackets(o, host, table, keys, fresh.text)] }
+    if dotted { return [add_dotted(o, host, table, keys, fresh.text)] }
+    if keys.len() > 1 || is_table_value(fresh) { return [add_section(o, table, keys, fresh)] }
+    [add_pair(o, table, keys[0], fresh.text)]
+}
+
+/// One more dotted key below the last pair that names the table.
+priv fn add_dotted(o: Outline, host: u64, table: u64, keys: [str], text: [u8]) -> Patch {
+    let last = o.items.len() - 1
+    while last > 0 && !is_own_pair(o, o.items[last], table, host) { last -= 1 }
+    let look = look_of(o, .None, .Some(last))
+    let out = std.bytes.Bytes.new()
+    push_pair_line(mut out, o, look)
+    push_names(mut out, node_at(o, table), host, keys)
+    push_equals(mut out, look.tight)
+    out.push_bytes(text)
+    insertion(gap_before(o, last + 1).line_end, move out)
+}
+
+/// Writes the name of a pair below `host`: a table made by dotted keys, and then `keys`.
+priv fn push_names(mut out: std.bytes.Bytes, table: Node, host: u64, keys: [str]) {
+    push_keys_below(mut out, table, host)
+    for i in 0..keys.len() {
+        if i > 0 || table.id() > host { out.push_byte('.') }
+        push_key(mut out, keys[i])
+    }
+}
+
+priv fn insertion(at: u64, move text: std.bytes.Bytes) -> Patch { Patch { from: at, to: at, text: move text } }
+
+/// A pair in a table with a header, in one that needs a header first, or at the top of the document.
+priv fn add_pair(o: Outline, table: u64, key: str, text: [u8]) -> Patch {
+    let header = header_item(o, table)
+    let first = if header is .Some(at) { at + 1 } else { 0 }
+    let out = std.bytes.Bytes.new()
+    if header.is_none() && table > 0 {
+        let above = first_item_within(o, table)
+        let look = look_of_section(o, .Some(above))
+        push_span(mut out, o.b, look.header)
+        push_header(mut out, node_at(o, table), [], false)
+        push_pair_line(mut out, o, look)
+        push_pair(mut out, key, look.tight, text)
+        return above_section(o, above, out)
+    }
+    let stop = section_stop(o, first)
+    if stop > first {
+        let look = look_of(o, .None, .Some(stop - 1))
+        push_pair_line(mut out, o, look)
+        push_pair(mut out, key, look.tight, text)
+        return insertion(gap_before(o, stop).line_end, move out)
+    }
+    if header.is_some() {
+        push_pair_line(mut out, o, look_of(o, header, .None))
+        push_pair(mut out, key, false, text)
+        return insertion(gap_before(o, stop).tail_end, move out)
+    }
+    if !o.items.is_empty() {
+        push_pair(mut out, key, false, text)
+        return above_section(o, 0, out)
+    }
+    if !is_empty_line(o.b, line_head(o.b, o.b.len())) { out.push_str(o.newline) }
+    push_pair(mut out, key, false, text)
+    out.push_str(o.newline)
+    insertion(o.b.len(), move out)
+}
+
+priv fn push_pair(mut out: std.bytes.Bytes, key: str, tight: bool, text: [u8]) {
+    push_key(mut out, key)
+    push_equals(mut out, tight)
+    out.push_bytes(text)
+}
+
+/// Puts lines above item `at` and the comments that lead to it, with empty lines around them.
+priv fn above_section(o: Outline, at: u64, lines: std.bytes.Bytes) -> Patch {
+    let lead = gap_before(o, at).lead
+    let out = std.bytes.Bytes.new()
+    if lead > body_start(o.b) && !is_empty_line(o.b, line_head(o.b, lead - 1)) { out.push_str(o.newline) }
+    out.push_bytes(lines)
+    out.push_str(o.newline)
+    out.push_str(o.newline)
+    insertion(lead, move out)
+}
+
+/// Puts lines below everything that belongs to a table or array, with empty lines around them.
+priv fn below_section(o: Outline, id: u64, lines: std.bytes.Bytes) -> Patch {
+    let b = o.b
+    let out = std.bytes.Bytes.new()
+    let at = if id == 0 { content_stop(b) } else { gap_before(o, last_item_within(o, id) + 1).tail_end }
+    if at == body_start(b) {
+        out.push_bytes(lines)
+        out.push_str(o.newline)
+        return insertion(at, move out)
+    }
+    out.push_str(o.newline)
+    out.push_str(o.newline)
+    out.push_bytes(lines)
+    if !is_empty_line(b, next_line(b, at)) { out.push_str(o.newline) }
+    insertion(at, move out)
+}
+
+/// Where the last line ends that has something on it, or the start of the text.
+priv fn content_stop(b: [u8]) -> u64 {
+    let at = white_start(b, b.len())
+    if at <= body_start(b) { body_start(b) } else { line_stop(b, at) }
+}
+
+/// A new header with its pairs.
+priv fn add_section(o: Outline, table: u64, keys: Vec<str>, fresh: Fresh) -> Patch {
+    let look = look_of_section(o, model_section(o, table))
+    let out = std.bytes.Bytes.new()
+    push_span(mut out, o.b, look.header)
+    let last = keys.len() - 1
+    if is_table_value(fresh) {
+        push_header(mut out, node_at(o, table), keys, false)
+        if fresh.value is .Some(value) { push_rows(mut out, o, look, value) }
+    } else {
+        push_header(mut out, node_at(o, table), keys.view_of()[0..last], false)
+        push_pair_line(mut out, o, look)
+        push_pair(mut out, keys[last], look.tight, fresh.text)
+    }
+    below_section(o, table, out)
+}
+
+/// The header a new table in `table` is written like: the last one beside it, or else the first one that
+/// belongs to `table`.
+priv fn model_section(o: Outline, table: u64) -> Option<u64> {
+    let model: Option<u64> = .None
+    let beside = false
+    for i in 0..o.items.len() {
+        if !o.items[i].header { continue }
+        let node = node_at(o, o.items[i].id)
+        let up = node.parent() ?? node
+        if up.is_array() { up = up.parent() ?? up }
+        if up.id() == table && node.id() != table {
+            model = .Some(i)
+            beside = true
+        } else if !beside && model.is_none() && is_within(node, table) {
+            model = .Some(i)
+        }
+    }
+    model
+}
+
+priv fn plan_insert(o: Outline, array: u64, index: u64, fresh: Fresh) -> Vec<Patch> fails { EditError } {
+    let node = node_at(o, array)
+    if node.style() == .Inline { return [insert_item(o, brackets_of(o.b, node, []), index, fresh.text)] }
+    let .Some(value) = fresh.value else { fail EditError { kind: .OnlyTables, key: node.path() } }
+    if !(value is .Table { .. }) { fail EditError { kind: .OnlyTables, key: node.path() } }
+    let at_end = index == node.len()
+    let near = node.at(if at_end { index - 1 } else { index }) ?? node
+    let model = header_item(o, near.id()) ?? 0
+    let look = look_of_section(o, .Some(model))
+    let out = std.bytes.Bytes.new()
+    push_span(mut out, o.b, look.header)
+    push_header(mut out, node, [], true)
+    push_rows(mut out, o, look, value)
+    if at_end { [below_section(o, array, out)] } else { [above_section(o, model, out)] }
+}
+
+priv fn plan_replace(o: Outline, id: u64, fresh: Fresh) -> Vec<Patch> fails { EditError } {
+    let node = node_at(o, id)
+    let out = std.bytes.Bytes.new()
+    if has_own_text(node) {
+        out.push_bytes(fresh.text)
+        return [Patch { from: node.span().start, to: node.span().end, text: out }]
+    }
+    if node.style() == .Dotted { return replace_dotted(o, node, node, fresh.text) }
+    let first = first_item_within(o, id)
+    let around = node.parent() ?? node
+    if node.is_table() && is_table_value(fresh) {
+        let own = header_item(o, id)
+        let place = own ?? first
+        let look = look_of_section(o, .Some(place))
+        if own.is_some() {
+            out.push_bytes(o.b[o.items[place].start..line_stop(o.b, o.items[place].end)])
+        } else {
+            push_header(mut out, node, [], false)
+        }
+        if fresh.value is .Some(value) { push_rows(mut out, o, look, value) }
+        return cut_lines(o, id, .Some(place), out)
+    }
+    if around.is_array() {
+        if node.is_table() && fresh.raw_doc is .Some(raw_doc) {
+            if raw_doc.root().at(0) is .Some(raw_val) && raw_val.is_table() {
+                let own = header_item(o, id)
+                let place = own ?? first
+                let look = look_of_section(o, .Some(place))
+                if own.is_some() {
+                    out.push_bytes(o.b[o.items[place].start..line_stop(o.b, o.items[place].end)])
+                } else {
+                    push_header(mut out, node, [], false)
+                }
+                push_raw_rows(mut out, o, look, raw_doc, raw_val)
+                return cut_lines(o, id, .Some(place), out)
+            }
+        }
+        fail EditError { kind: .OnlyTables, key: around.path() }
+    }
+    if node.is_array() && is_tables_value(fresh) {
+        push_sections(mut out, o, node, look_of_section(o, .Some(first)), fresh)
+        return cut_lines(o, id, .Some(first), out)
+    }
+    let key = node.key() ?? ""
+    let implicit = around.style() == .Implicit
+    // The pair goes above the first header of the table around it. That can be one of those that go.
+    if (implicit || around.id() == 0) && first_item_within(o, around.id()) == first {
+        let look = look_of_section(o, .Some(first))
+        if implicit {
+            push_header(mut out, around, [], false)
+            push_pair_line(mut out, o, look)
+        }
+        push_pair(mut out, key, implicit && look.tight, fresh.text)
+        return cut_lines(o, id, .Some(first), out)
+    }
+    let patches = cut_lines(o, id, .None, out)
+    if around.style() == .Dotted {
+        patches.push(add_dotted(o, host_of(around), around.id(), [key], fresh.text))
+    } else {
+        patches.push(add_pair(o, around.id(), key, fresh.text))
+    }
+    patches
+}
+
+/// Writes `[[name]]` with its pairs for each table of an array.
+priv fn push_sections(mut out: std.bytes.Bytes, o: Outline, array: Node, look: PairLook, fresh: Fresh) {
+    let .Some(value) = fresh.value else { return () }
+    if value is .Array { items } {
+        for i in 0..items.len() {
+            if i > 0 {
+                out.push_str(o.newline)
+                out.push_str(o.newline)
+                push_span(mut out, o.b, look.header)
+            }
+            push_header(mut out, array, [], true)
+            push_rows(mut out, o, look, items[i])
+        }
+    }
+}
+
+/// Puts `name = text` in the place of the first pair below `gone`, a table made by dotted keys or a value
+/// in one. All other lines of `gone` go. `name` is the one of `node`, which is `gone` or around it.
+priv fn replace_dotted(o: Outline, gone: Node, node: Node, text: [u8]) -> Vec<Patch> {
+    let host = host_of(node)
+    let out = std.bytes.Bytes.new()
+    push_keys_below(mut out, node, host)
+    if node_at(o, host).style() == .Inline { return replace_entries(o, host, gone.id(), move out, text) }
+    let first: u64 = 0
+    while first + 1 < o.items.len() && !is_own_pair(o, o.items[first], gone.id(), host) { first += 1 }
+    push_equals(mut out, is_tight(o.b, node_at(o, o.items[first].id)))
+    out.push_bytes(text)
+    cut_lines(o, gone.id(), .Some(first), out)
+}
+
+priv fn plan_remove(o: Outline, id: u64) -> Vec<Patch> fails { EditError } {
+    let node = node_at(o, id)
+    let around = node.parent() ?? node
+    let host = node_at(o, host_of(node))
+    // What made the table around it goes with the last value in it, so that is written in its place.
+    if around.len() == 1 {
+        if around.is_array() && around.style() == .Header {
+            return plan_replace(o, around.id(), Fresh { text: "[]", value: .None, raw_doc: .None })?
+        }
+        if around.style() == .Dotted { return replace_dotted(o, node, around, "{}") }
+        if around.style() == .Implicit {
+            let out = std.bytes.Bytes.new()
+            push_header(mut out, around, [], false)
+            return cut_lines(o, id, .Some(first_item_within(o, id)), out)
+        }
+    }
+    if host.style() == .Inline { return drop_entries(o, host.id(), id) }
+    cut_lines(o, id, .None, std.bytes.Bytes.new())
+}
+
+/// Takes the lines of `id` away: a section from its header to the comments right below its last pair,
+/// and other pairs with the comment on them. `text` takes the place of item `place`.
+priv fn cut_lines(o: Outline, id: u64, place: Option<u64>, move text: std.bytes.Bytes) -> Vec<Patch> {
+    let b = o.b
+    let patches: Vec<Patch> = []
+    let cuts: Vec<Span> = []
+    let i: u64 = 0
+    while i < o.items.len() {
+        let item = o.items[i]
+        let next = i + 1
+        if is_within(node_at(o, item.id), id) {
+            if item.header { next = section_stop(o, next) }
+            let gap = gap_before(o, next)
+            let stop = if item.header { gap.tail_end } else { gap.line_end }
+            if place == .Some(i) {
+                patches.push(Patch { from: item.start, to: stop, text: std.mem.take(mut text) })
+            } else {
+                add_cut(b, mut cuts, line_head(b, item.start), next_line(b, stop))
+            }
+        }
+        i = next
+    }
+    for cut in cuts { patches.push(Patch { from: cut.start, to: cut.end, text: std.bytes.Bytes.new() }) }
+    patches
+}
+
+/// Adds whole lines to those that go. Empty lines on both sides become those of one side, and none stay
+/// at the start and the end of the text.
+priv fn add_cut(b: [u8], mut cuts: Vec<Span>, from: u64, to: u64) {
+    let top = body_start(b)
+    let cut = Span { start: from, end: to }
+    if !cuts.is_empty() && cuts[cuts.len() - 1].end == from {
+        cut.start = cuts[cuts.len() - 1].start
+        cuts.truncate(cuts.len() - 1)
+    }
+    if cut.start == top || is_empty_line(b, line_head(b, cut.start - 1)) {
+        while cut.end < b.len() && is_empty_line(b, cut.end) { cut.end = next_line(b, line_stop(b, cut.end)) }
+    }
+    if cut.end == b.len() {
+        while cut.start > top && is_empty_line(b, line_head(b, cut.start - 1)) { cut.start = line_head(b, cut.start - 1) }
+    }
+    cuts.push(cut)
+}
+
+/// Writes another key in every header and pair that names the node.
+priv fn plan_rename(o: Outline, id: u64, key: str) -> Vec<Patch> {
+    let host = node_at(o, host_of(node_at(o, id)))
+    let patches: Vec<Patch> = []
+    if host.style() == .Inline {
+        let found = brackets_of(o.b, host, [])
+        for i in 0..found.items.len() { add_rename(o, found.items[i], id, key, mut patches) }
+    } else {
+        for i in 0..o.items.len() { add_rename(o, o.items[i], id, key, mut patches) }
+    }
+    patches
+}
+
+priv fn add_rename(o: Outline, item: Item, id: u64, key: str, mut patches: Vec<Patch>) {
+    let node = node_at(o, item.id)
+    if !is_within(node, id) { return () }
+    // Below a header of the table itself a pair does not name it.
+    let keyed = keyed_below(node, if item.header { 0 } else { host_of(node) })
+    let from = item.start
+    while o.b[from] == '[' { from += 1 }
+    for i in 0..keyed.len() {
+        let part = key_part(o.b, from)
+        if keyed[i] == id {
+            let out = std.bytes.Bytes.new()
+            push_key(mut out, key)
+            patches.push(Patch { from: part.start, to: part.end, text: out })
+            return ()
+        }
+        from = after_blanks(o.b, part.end) + 1
+    }
+}
+
+/// The key that begins at `at` or behind the blanks there.
+priv fn key_part(b: [u8], at: u64) -> Span {
+    let start = after_blanks(b, at)
+    let quote = b[start]
+    let end = start + 1
+    if quote == '"' || quote == '\'' {
+        while b[end] != quote { end += if quote == '"' && b[end] == '\\' { 2 } else { 1 } }
+        end += 1
+    } else {
+        while end < b.len() && is_bare_byte(b[end]) { end += 1 }
+    }
+    Span { start: start, end: end }
+}

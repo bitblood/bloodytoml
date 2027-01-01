@@ -1,0 +1,135 @@
+/// Reading a text into types of your own, and writing them.
+namespace bloodytoml
+
+/// Reads a text or UTF-8 bytes into a type of your own that has [[std.Json]].
+///
+///     @derive(std.Json)
+///     pub struct Server { pub host: str, pub port: u16 = 8080, pub since: Option<bloodytoml.DateTime> }
+///
+///     let server = bloodytoml.decode<Server>("host = 'a'\nsince = 2025-12-18")?
+///
+/// The rules for missing and unknown keys are those of [[std.Json]], and so are its attributes. Fails with
+/// an [[Error]] that names the key and points into the text, also when the type is what does not fit.
+///
+/// - A date or time fits a [[DateTime]], and a `str` as its text.
+/// - `inf` and `nan` fit a [[Value]] only.
+/// - An integer fits a float. One that a float cannot hold is rounded.
+/// - At most 127 arrays and tables may sit inside each other.
+pub fn decode<T: std.Json>(bytes: [u8], options: Options = Options {}) -> T fails { Error } {
+    let scratch = Scratch.new()
+    scratch.parse_view(bytes, options)?.decode<T>()?
+}
+
+/// The whole document as a type of your own, see [[decode]].
+pub fn Doc.decode<T: std.Json>(doc: Doc) -> T fails { Error } { doc.root().decode<T>()? }
+
+/// This node and all below it as a type of your own, see [[decode]].
+pub fn Node.decode<T: std.Json>(n: Node) -> T fails { Error } {
+    let out = std.bytes.Bytes.new()
+    out.push_str(TOML_JSON_TAG)
+    let w = JsonWriter { out: move out, marked: true, tracked: false, marks: [] }
+    if write_json(mut w, n, std.json.MAX_DEPTH) is .Some(id) {
+        let deep = n.node(id.to_u64()) ?? n
+        // The document itself counts for `std.json`, but not for the reader of TOML.
+        let max = if n.id == 0 { std.json.MAX_DEPTH - 1 } else { std.json.MAX_DEPTH }
+        fail error_near(deep, .TooDeep { max: max }, deep.path())
+    }
+    std.json.decode_bytes<T>(w.out.view_of()) catch { bad => fail explain_bad(n, bad) }
+}
+
+/// Writes a value of your own type as a document, see [[emit]].
+///
+/// - A [[DateTime]] is written as a date, not as a string.
+/// - A field without a value, such as an `Option` that is `.None`, is left out.
+/// - So is a field with a float that is `inf` or `nan`, because [[std.json]] writes it the same way. To
+///   keep it, use a [[Value]] for the field.
+///
+/// Fails with an [[EncodeError]] when the value is no table, when an array holds an element without a
+/// value, when an integer does not fit an `i64`, and when more than 127 arrays and tables sit inside
+/// each other.
+pub fn encode<T: std.Json>(x: T, options: EmitOptions = EmitOptions {}) -> str fails { EncodeError } {
+    match Value.of(x)? {
+        .Table { table } => emit(table, options)
+        _ => fail EncodeError { kind: .NotATable, key: "" }
+    }
+}
+
+/// Any type of your own as a value, with the rules of [[encode]].
+pub fn Value.of<T: std.Json>(x: T) -> Value fails { EncodeError } { value_from_json(std.json.encode(x), true)? }
+
+/// What [[std.json]] says about the JSON of a node, said about its text.
+priv fn explain_bad(n: Node, bad: std.json.Bad) -> Error {
+    let node = node_at_json(n, bad.at)
+    if bad.found == .Missing {
+        let key = node.path()
+        if !key.is_empty() { key.push(".") }
+        key.push(quote_key(bad.field ?? ""))
+        return error_near(node, .Missing(type_in_words(bad.expected)), move key)
+    }
+    if bad.expected == "a known field" {
+        let e = error_near(node, .WrongType { want: "a known key", got: "`${quote_key(node.key() ?? "")}`" }, node.path())
+        let start = (node.key_span() ?? node.span()).start
+        let place = place_at(node.src, start)
+        return Error { line: place.line, column: place.column, offset: start, ..e }
+    }
+    if bad.found == .Comma || bad.found == .Close || bad.found == .CloseList {
+        let around = if bad.found == .Comma { node.parent() ?? n } else { node }
+        if around.is_table() {
+            return error_near(around, .WrongType { want: "a table with one key", got: "one with ${around.len()}" }, around.path())
+        }
+        if around.is_array() {
+            let want = if bad.found == .Comma { "fewer elements" } else { "more elements" }
+            return error_near(around, .WrongType { want: want, got: "an array of ${around.len()}" }, around.path())
+        }
+    }
+    let (want, got) = misfit(node, bad.expected)
+    error_near(node, .WrongType { want: move want, got: move got }, node.path())
+}
+
+/// The innermost node whose JSON holds this byte.
+priv fn node_at_json(n: Node, at: u64) -> Node from { n } {
+    // The JSON is made a second time, so that reading without a mistake does not have to remember places.
+    let out = std.bytes.Bytes.new()
+    out.push_str(TOML_JSON_TAG)
+    let w = JsonWriter { out: move out, marked: true, tracked: true, marks: [] }
+    let _ = write_json(mut w, n, std.json.MAX_DEPTH)
+    let id = n.id
+    for mark in w.marks { if mark.at <= at { id = mark.id } }
+    Node { store: n.store, src: n.src, id: id }
+}
+
+/// What a type wants, and what it got instead. A number is only shown when a number is wanted.
+priv fn misfit(node: Node, expected: str) -> (str, str) {
+    let raw = text_of(node.raw())
+    let is_float = expected == "f64" || expected == "f32"
+    if node.is_float() && is_float {
+        let finite = (node.as_f64() ?? 0.0).is_finite()
+        return (if finite { "a number of 32 bits" } else { "a finite number" }, move raw)
+    }
+    let want = type_in_words(expected)
+    if node.is_int() && want.starts_with("an integer") { return (move want, move raw) }
+    (move want, kind_in_words(node.kind()))
+}
+
+/// The type names of [[std.json]] for somebody who wrote TOML.
+priv fn type_in_words(expected: str) -> str {
+    match expected {
+        "str" => "a string"
+        "bool" => "a boolean"
+        "f32" | "f64" => "a number"
+        "i8" => "an integer from -128 to 127"
+        "i16" => "an integer from -32768 to 32767"
+        "i32" => "an integer from -2147483648 to 2147483647"
+        "i64" => "an integer"
+        "u8" => "an integer from 0 to 255"
+        "u16" => "an integer from 0 to 65535"
+        "u32" => "an integer from 0 to 4294967295"
+        "u64" => "an integer that is not negative"
+        "a list" | "Vec" => "an array"
+        "an object" | "Map" | "Table" => "a table"
+        "DateTime" => "a date or time"
+        "Value" => "a value"
+        // The name of the caller's type, or a description that one has written.
+        _ => if is_bare(expected) { "`${expected}`" } else { expected.clone() }
+    }
+}

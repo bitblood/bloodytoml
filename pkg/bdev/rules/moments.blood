@@ -1,0 +1,141 @@
+/// Dates and times: what one holds, and the many ways to write it.
+namespace bloodytoml_rules
+
+@derive(Copy, Eq, Show)
+priv enum Form { Offset, Local, Date, Time }
+
+/// A date, a time or both. What `form` leaves out is zero.
+@derive(Copy, Eq, Show)
+priv struct Moment {
+    priv form: Form
+    priv year: u64
+    priv month: u64
+    priv day: u64
+    priv hour: u64
+    priv minute: u64
+    /// 60 is a leap second.
+    priv second: u64
+    priv nano: u32
+    /// Minutes ahead of UTC.
+    priv offset: i32
+}
+
+priv const NO_MOMENT: Moment = Moment {
+    form: .Date, year: 0, month: 0, day: 0, hour: 0, minute: 0, second: 0, nano: 0, offset: 0,
+}
+
+/// The one form in which bloodytoml shows a moment: `T`, `Z`, seconds always, no zeros at the end of a
+/// fraction.
+priv fn shown(m: Moment) -> str {
+    let out = ""
+    if m.form != .Time { out.push("${digits(m.year, 4)}-${digits(m.month, 2)}-${digits(m.day, 2)}") }
+    if m.form == .Offset || m.form == .Local { out.push("T") }
+    if m.form != .Date { out.push("${digits(m.hour, 2)}:${digits(m.minute, 2)}:${digits(m.second, 2)}") }
+    if m.nano > 0 { out.push(".${without_end_zeros(digits(m.nano.to_u64(), 9))}") }
+    if m.form == .Offset { out.push(shown_offset(m.offset)) }
+    out
+}
+
+priv fn shown_offset(offset: i32) -> str {
+    if offset == 0 { return "Z" }
+    let ahead = offset.unsigned_abs().to_u64()
+    "${if offset < 0 { "-" } else { "+" }}${digits(ahead / 60, 2)}:${digits(ahead % 60, 2)}"
+}
+
+priv fn without_end_zeros(text: str) -> str {
+    let end = text.len()
+    while end > 0 && text.byte(end - 1) == '0' { end -= 1 }
+    text[0..end]
+}
+
+/// `value` with zeros in front until it has `width` digits.
+priv fn digits(value: u64, width: u64) -> str {
+    let text = "${value}"
+    if text.len() >= width { return text }
+    "${"0".repeat(width - text.len())}${text}"
+}
+
+/// Draws a moment and writes it in one of the ways `spec` allows.
+priv fn draw_moment(mut t: std.Tape, spec: bloodytoml.Spec) -> Spelled {
+    let forms: [Form; 4] = [.Offset, .Local, .Date, .Time]
+    let m = Moment { form: forms[t.pick(4)], ..NO_MOMENT }
+    if m.form != .Time { draw_day(mut t, mut m) }
+    if m.form == .Offset { m.offset = draw_offset(mut t) }
+    if m.form == .Date { return Spelled { held: .Time(m), written: shown(m) } }
+    m.hour = t.pick(24)
+    m.minute = t.pick(60)
+    if t.pick(12) == 0 { end_month_late(mut m) }
+    let out = ""
+    if m.form != .Time {
+        let marks: [str; 3] = ["T", "t", " "]
+        out.push("${digits(m.year, 4)}-${digits(m.month, 2)}-${digits(m.day, 2)}${marks[t.pick(3)]}")
+    }
+    out.push("${digits(m.hour, 2)}:${digits(m.minute, 2)}")
+    let newer = spec == .V1_1 && m.second == 0 && t.pick(4) == 0
+    if !newer {
+        if m.second == 0 { m.second = t.pick(60) }
+        out.push(":${digits(m.second, 2)}")
+        if t.pick(3) == 0 { push_fraction(mut t, mut m, mut out) }
+    }
+    if m.form == .Offset { out.push(spelled_offset(mut t, m.offset)) }
+    Spelled { held: .Time(m), written: out, newer: newer }
+}
+
+priv fn draw_day(mut t: std.Tape, mut m: Moment) {
+    let years: [u64; 10] = [0, 1, 4, 100, 1900, 1970, 2000, 2024, 9998, 9999]
+    m.year = if t.bool() { years[t.pick(10)] } else { t.pick(10_000) }
+    m.month = 1 + t.pick(12)
+    let last = days_in(m.year, m.month)
+    m.day = if t.pick(4) == 0 { last } else { 1 + t.pick(last) }
+}
+
+/// Days of a month in the calendar that is used today, also for years before it.
+priv fn days_in(year: u64, month: u64) -> u64 {
+    match month {
+        4 | 6 | 9 | 11 => 30
+        2 => if (year % 4 == 0 && year % 100 != 0) || year % 400 == 0 { 29 } else { 28 }
+        _ => 31
+    }
+}
+
+priv fn draw_offset(mut t: std.Tape) -> i32 {
+    let edges: [i32; 7] = [0, 0, 60, -420, 1439, -1439, 330]
+    if t.bool() { edges[t.pick(7)] } else { t.int_span(-1439, 1439).to_i32() }
+}
+
+/// Second 60 is right only as the last second of a month in UTC, see RFC 3339, section 5.7.
+priv fn end_month_late(mut m: Moment) {
+    m.second = 60
+    if m.form != .Time { m.day = days_in(m.year, m.month) }
+    let minutes = 1439 + m.offset
+    if minutes >= 1440 {
+        minutes -= 1440
+        m.day = 1
+        m.month += 1
+        if m.month > 12 {
+            m.month = 1
+            // The year after 9999 cannot be written, and any other year is as good.
+            m.year = if m.year == 9999 { 2000 } else { m.year + 1 }
+        }
+    }
+    m.hour = minutes.to_u64() / 60
+    m.minute = minutes.to_u64() % 60
+}
+
+/// Digits after the ninth are cut off, not rounded.
+priv fn push_fraction(mut t: std.Tape, mut m: Moment, mut out: str) {
+    out.push(".")
+    let unit: u32 = 100_000_000
+    for _ in 0..1 + t.pick(if t.pick(4) == 0 { 30 } else { 9 }) {
+        let digit = t.pick(10)
+        m.nano += digit.to_u32() * unit
+        unit = unit / 10
+        out.push("${digit}")
+    }
+}
+
+priv fn spelled_offset(mut t: std.Tape, offset: i32) -> str {
+    if offset != 0 { return shown_offset(offset) }
+    let zeros: [str; 4] = ["Z", "z", "+00:00", "-00:00"]
+    zeros[t.pick(4)].clone()
+}

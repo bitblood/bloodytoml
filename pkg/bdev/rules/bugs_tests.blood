@@ -1,0 +1,46 @@
+namespace bloodytoml_rules
+
+// Regression tests for formerly open bugs of bloodytoml.
+
+/// "A float consists of an integer part [...] followed by a fractional part and/or an exponent part."
+test "a whole number of three digits may have a negative exponent" {
+    let doc = bloodytoml.parse("a = 100e-1\nb = 123E-04")?
+    assert doc.root().get("a") is .Some(a) && a.as_f64() == .Some(10.0)
+    assert doc.root().get("b") is .Some(b) && b.as_f64() == .Some(0.0123)
+}
+
+/// Rule 9.
+test "R9 reading again allocates nothing" (seed: u64) {
+    let broken = each(seed) { t =>
+        let made = draw_made(mut t)
+        let why = reads_again_for_free(.Sound, draw_way(mut t), made.text, bloodytoml.Options { spec: made.spec })?
+        .Some("${as_literal(made.text)}: ${why}")
+    }
+    assert broken == ""
+}
+
+/// Rule 4: "A limit is checked before memory is taken."
+test "R4 a text that is too large is not copied" {
+    let broken = ""
+    for way in WAYS { broken.push(stops_early(.Sound, way, way != .View) ?? "") }
+    assert broken == ""
+}
+
+/// Rule 1: "Never a trap." `max_depth` takes any number, but the reader calls itself for every level.
+test "R1 a high `max_depth` does not end the process" {
+    let deep = "a = ${"[".repeat(100_000)}"
+    let result = try bloodytoml.parse(deep, max_depth: 100_000)
+    assert result is .Err(_)
+}
+
+/// "NeedsNewerSpec: Allowed since TOML 1.1, but the text was read as 1.0." TOML 1.1 does not allow it.
+test "a bad `\\x` is a bad escape in TOML 1.0 as well" {
+    let result = try bloodytoml.parse("a = \"\\xZZ\"", spec: .V1_0)
+    assert result is .Err(e) && e.kind == .BadEscape
+}
+
+/// An error should stand at the character that is wrong, not at the right one after it.
+test "the place of broken UTF-8 is where the broken character starts" {
+    let result = try bloodytoml.parse(b"a = \"\xE2\x82\"")
+    assert result is .Err(e) && e.offset == 5
+}

@@ -1,0 +1,454 @@
+/// Tidying a text: blanks, empty lines, quotes of keys, and long arrays.
+///
+/// The values and the comments come from the text as the reader found them. Only what stands between
+/// them is written anew.
+namespace bloodytoml
+
+@derive(Copy, Eq, Show)
+pub struct FormatOptions {
+    /// An array that would end behind this column gets one line for each element.
+    pub width: u64 = 100
+    /// Blanks before the entries of an array or inline table over several lines, for each level. At
+    /// most 100 per level and 1,600 in total are written.
+    pub indent: u64 = 4
+    /// Sorts the pairs of every table and the tables by their keys. Comments right above a pair or a
+    /// header move with it. Elements of arrays keep their order.
+    pub sort_keys: bool = false
+    pub spec: Spec = .V1_1
+    /// Never more than 1 GiB, whatever is given here.
+    pub max_input_bytes: u64 = 268_435_456
+    /// How many arrays and tables may sit inside each other.
+    pub max_depth: u64 = 128
+    /// How many values, arrays and tables a text may hold.
+    pub max_nodes: u64 = 1_000_000
+    /// Pass a random number when the text comes from a stranger, see [[Options]].
+    pub hash_seed: u64 = 0
+}
+
+/// Tidies a text. Every value, every comment and their order stay, and so does the way strings, numbers
+/// and dates are written. Formatting twice changes nothing more.
+///
+/// - One blank around `=`, after a comma and before a comment. Pairs and headers start their line.
+/// - One empty line before a header and the comments that lead to it, elsewhere at most one.
+/// - A key has quotes only when it needs them.
+/// - An array over several lines, or too long for one, has one element on each line and a comma after
+///   the last. An inline table stays on one line when it stands on one, because TOML 1.0 has no other.
+/// - The first line break outside of strings decides the kind of all others. The text ends with one.
+///
+/// Fails when the text is not TOML.
+pub fn format(text: str, options: FormatOptions = FormatOptions {}) -> str fails { Error } {
+    let out = std.bytes.Bytes.new()
+    format_into(text, mut out, options)?
+    text_of(out)
+}
+
+/// Adds the tidied text to `out`. After an error `out` is the same as before.
+pub fn format_into(text: str, mut out: std.bytes.Bytes, options: FormatOptions = FormatOptions {}) -> () fails { Error } {
+    let parse_options = Options {
+        spec: options.spec,
+        max_input_bytes: options.max_input_bytes,
+        max_depth: options.max_depth,
+        max_nodes: options.max_nodes,
+        hash_seed: options.hash_seed,
+    }
+    let doc = parse(text, parse_options)?
+    let o = outline_of(doc)
+    let p = Printer {
+        out: std.bytes.Bytes.new(),
+        start: 0,
+        column: 0,
+        shapes: shapes_of(o, doc.node_count()),
+        options: options,
+        newline: o.newline.clone(),
+    }
+    if body_start(o.b) > 0 { p.out.push_str("\u{feff}") }
+    p.start = p.out.len()
+    put_section(mut p, o, .None)
+    if options.sort_keys {
+        let places: Vec<u64> = Vec.filled(doc.node_count(), 0)
+        for i in 0..o.items.len() { if o.items[i].header { places[o.items[i].id] = i + 1 } }
+        put_tables(mut p, o, places, 0)
+    } else {
+        for i in 0..o.items.len() { if o.items[i].header { put_section(mut p, o, .Some(i)) } }
+    }
+    if p.out.len() > p.start { p.out.push_str(p.newline) }
+    out.push_bytes(p.out)
+}
+
+priv struct Printer {
+    priv out: std.bytes.Bytes
+    /// Where the first line begins in `out`.
+    priv start: u64
+    /// Characters on the last line so far.
+    priv column: u64
+    /// One for each node.
+    priv shapes: Vec<Shape>
+    priv options: FormatOptions
+    priv newline: str
+}
+
+priv fn chars_in(b: [u8]) -> u64 {
+    let count: u64 = 0
+    // A byte that continues a character starts with the bits 10.
+    for i in 0..b.len() { if b[i] & 0xC0 != 0x80 { count += 1 } }
+    count
+}
+
+/// Looks at every value before those around it.
+priv fn shapes_of(o: Outline, count: u64) -> Vec<Shape> {
+    let shapes = Vec.filled(count, Shape { nodes: 1, chars: .None, spread: false })
+    let id = count
+    while id > 1 {
+        id -= 1
+        let node = node_at(o, id)
+        if node.style() == .Inline {
+            shapes[id] = brackets_shape(o, node, shapes)
+        } else if has_own_text(node) && !has_break(node.raw(), 0, node.raw().len()) {
+            shapes[id].chars = .Some(chars_in(node.raw()))
+        }
+    }
+    shapes
+}
+
+priv fn brackets_shape(o: Outline, node: Node, shapes: Vec<Shape>) -> Shape {
+    let found = brackets_of(o.b, node, shapes)
+    let count = found.items.len()
+    if count == 0 {
+        // Without a comment line breaks between brackets mean nothing.
+        let empty = after_white(o.b, found.open) == found.close
+        return Shape { nodes: 1, chars: if empty { .Some(2) } else { .None }, spread: !empty }
+    }
+    let chars: u64 = (count - 1) * 2 + if found.table { 4 } else { 2 }
+    let (even, spread) = (true, false)
+    let at = found.open
+    let name = std.bytes.Bytes.new()
+    for item in found.items {
+        spread = spread || has_break(o.b, at, item.start)
+        at = item.end
+        if shapes[item.id].chars is .Some(more) { chars += more } else { even = false }
+        if found.table {
+            let child = node_at(o, item.id)
+            name.clear()
+            push_keys_below(mut name, child, host_of(child))
+            chars += chars_in(name) + 3
+        }
+    }
+    spread = spread || has_break(o.b, at, found.close)
+    let last = found.items[count - 1].id
+    Shape { nodes: last + shapes[last].nodes - node.id(), chars: if even && !spread { .Some(chars) } else { .None }, spread: spread }
+}
+
+priv fn put(mut p: Printer, text: [u8]) {
+    p.out.push_bytes(text)
+    p.column += chars_in(text)
+}
+
+/// Maximum indentation columns written on any line.
+priv const MAX_FORMAT_INDENT: u64 = 1_600
+
+/// Starts a line, with an empty one before it when `apart`. The first line of the text is there already.
+priv fn put_line(mut p: Printer, level: u64, apart: bool) {
+    if p.out.len() > p.start {
+        p.out.push_str(p.newline)
+        if apart { p.out.push_str(p.newline) }
+    }
+    p.column = std.num.min(level.saturating_mul(std.num.min(p.options.indent, 100)), MAX_FORMAT_INDENT)
+    for _ in 0..p.column { p.out.push_byte(' ') }
+}
+
+priv fn put_comment(mut p: Printer, o: Outline, span: Span) {
+    let end = span.end
+    while o.b[end - 1] == ' ' || o.b[end - 1] == '\t' { end -= 1 }
+    p.out.push_bytes(o.b[span.start..end])
+}
+
+priv fn put_comment_behind(mut p: Printer, o: Outline, note: Option<Span>) {
+    if note is .Some(span) {
+        p.out.push_byte(' ')
+        put_comment(mut p, o, span)
+    }
+}
+
+/// Everything between two headers or two brackets, in the order it is written.
+priv struct Section {
+    /// Comments that stay on top when the values are sorted.
+    priv head: Vec<Note>
+    priv blocks: Vec<Block>
+    priv tail: Vec<Note>
+}
+
+/// A value with its comments.
+priv struct Block {
+    priv id: u64
+    priv notes: Vec<Note>
+    /// Whether there is an empty line right before the value.
+    priv apart: bool
+    priv behind: Option<Span>
+}
+
+priv fn section_of(o: Outline, from: u64, items: [Item], to: u64, sort: bool) -> Section {
+    let section = Section { head: [], blocks: [], tail: [] }
+    let at = from
+    for i in 0..items.len() {
+        let (notes, apart) = notes_in(o.b, at, items[i].start)
+        let behind = comment_behind(o.b, items[i].end)
+        at = if behind is .Some(note) { note.end } else { items[i].end }
+        section.blocks.push(Block { id: items[i].id, notes: notes, apart: apart, behind: behind })
+    }
+    let (tail, _) = notes_in(o.b, at, to)
+    section.tail = tail
+    if sort && !section.blocks.is_empty() { sort_section(o, mut section) }
+    section
+}
+
+/// Sorts by key. Comments above the first value stay on top when an empty line follows them.
+priv fn sort_section(o: Outline, mut section: Section) {
+    let notes = std.mem.take(mut section.blocks[0].notes)
+    let free: u64 = if section.blocks[0].apart { notes.len() } else { 0 }
+    if free == 0 { for i in 1..notes.len() { if notes[i].apart { free = i } } }
+    section.blocks[0].apart = false
+    for i in 0..notes.len() {
+        if i < free {
+            section.head.push(notes[i])
+        } else {
+            section.blocks[0].notes.push(Note { span: notes[i].span, apart: notes[i].apart && i > free })
+        }
+    }
+    section.blocks.sort_by { one, other => name_order(o, one.id, other.id) }
+    // An empty line sets the first one apart from the comments on top, and from nothing else.
+    let apart = !section.head.is_empty()
+    if section.blocks[0].notes.is_empty() { section.blocks[0].apart = apart } else { section.blocks[0].notes[0].apart = apart }
+}
+
+/// Compares the names of two values key by key.
+priv fn name_order(o: Outline, one: u64, other: u64) -> Ordering {
+    let (first, second) = (node_at(o, one), node_at(o, other))
+    let a = keyed_below(first, host_of(first))
+    let b = keyed_below(second, host_of(second))
+    for i in 0..std.num.min(a.len(), b.len()) {
+        let order = std.bytes.cmp(node_at(o, a[i]).key_bytes() ?? "", node_at(o, b[i]).key_bytes() ?? "")
+        if order != .Equal { return order }
+    }
+    a.len().cmp(b.len())
+}
+
+/// Where a list of lines stands: a header/root section, a multiline inline table, or a multiline array.
+@derive(Copy, Eq)
+priv enum LineMode { Section, InlineTable, Array }
+
+priv struct LinesFrame {
+    priv section: Section
+    priv level: u64
+    priv mode: LineMode
+    priv next: u64
+    priv quiet: bool
+    priv in_child: bool
+    priv close_bracket: u8
+}
+
+priv enum FormatFrame {
+    Lines { frame: LinesFrame }
+    Flat {
+        items: Vec<Item>
+        level: u64
+        table: bool
+        after: u64
+        next: u64
+    }
+}
+
+priv fn put_notes(mut p: Printer, o: Outline, notes: [Note], level: u64, mut quiet: bool) {
+    for note in notes {
+        put_line(mut p, level, note.apart && !quiet)
+        put_comment(mut p, o, note.span)
+        quiet = false
+    }
+}
+
+/// Writes the lines of a section iteratively. In brackets every value has a comma behind it.
+priv fn put_lines(mut p: Printer, o: Outline, move section: Section, level: u64, mode: LineMode) {
+    let quiet = mode != .Section || p.options.sort_keys
+    put_notes(mut p, o, section.head.view_of(), level, mut quiet)
+    let stack: Vec<FormatFrame> = [
+        .Lines(LinesFrame {
+            section: move section,
+            level: level,
+            mode: mode,
+            next: 0,
+            quiet: quiet,
+            in_child: false,
+            close_bracket: 0,
+        }),
+    ]
+    while !stack.is_empty() {
+        let frame = stack.pop() catch { NotFound {} => return () }
+        match move frame {
+            .Lines { frame: lines } => step_lines(mut p, o, mut stack, move lines)
+            .Flat { items, level: lv, table, after, next } => {
+                step_flat(mut p, o, mut stack, move items, lv, table, after, next)
+            }
+        }
+    }
+}
+
+priv fn step_lines(mut p: Printer, o: Outline, mut stack: Vec<FormatFrame>, move frame: LinesFrame) {
+    let section = move frame.section
+    let inside = frame.mode != .Section
+    if frame.in_child {
+        if inside { put(mut p, ",") }
+        put_comment_behind(mut p, o, section.blocks[frame.next - 1].behind)
+    }
+    let idx = frame.next
+    let q = frame.quiet
+    while idx < section.blocks.len() {
+        let id = section.blocks[idx].id
+        put_notes(mut p, o, section.blocks[idx].notes.view_of(), frame.level, mut q)
+        put_line(mut p, frame.level, section.blocks[idx].apart && !q)
+        q = false
+        let child = put_entry_or_open(mut p, o, id, frame.mode != .Array, frame.level, if inside { 1 } else { 0 })
+        if child is .Some(next_frame) {
+            stack.push(.Lines(LinesFrame {
+                section: move section,
+                level: frame.level,
+                mode: frame.mode,
+                next: idx + 1,
+                quiet: q,
+                in_child: true,
+                close_bracket: frame.close_bracket,
+            }))
+            stack.push(move next_frame)
+            return ()
+        }
+        if inside { put(mut p, ",") }
+        put_comment_behind(mut p, o, section.blocks[idx].behind)
+        idx += 1
+    }
+    put_notes(mut p, o, section.tail.view_of(), frame.level, mut q)
+    if frame.close_bracket != 0 {
+        put_line(mut p, frame.level - 1, false)
+        put(mut p, if frame.close_bracket == '}' { "}" } else { "]" })
+    }
+}
+
+priv fn step_flat(
+    mut p: Printer,
+    o: Outline,
+    mut stack: Vec<FormatFrame>,
+    move items: Vec<Item>,
+    level: u64,
+    table: bool,
+    after: u64,
+    next: u64,
+) {
+    let last = items.len() - 1
+    let blank_len: u64 = if table { 1 } else { 0 }
+    let idx = next
+    while idx <= last {
+        if idx > 0 { put(mut p, ", ") }
+        let elem_after = if idx < last { 1 } else { after + 1 + blank_len }
+        let child = put_entry_or_open(mut p, o, items[idx].id, table, level, elem_after)
+        if child is .Some(frame) {
+            stack.push(.Flat { items: move items, level: level, table: table, after: after, next: idx + 1 })
+            stack.push(move frame)
+            return ()
+        }
+        idx += 1
+    }
+    if table { put(mut p, " ") }
+    put(mut p, if table { "}" } else { "]" })
+}
+
+/// Writes a value, with its name when it has one, or returns a child frame for inline brackets.
+priv fn put_entry_or_open(mut p: Printer, o: Outline, id: u64, named: bool, level: u64, after: u64) -> Option<FormatFrame> {
+    let node = node_at(o, id)
+    if named {
+        let from = p.out.len()
+        push_keys_below(mut p.out, node, host_of(node))
+        p.out.push_str(" = ")
+        p.column += chars_in(p.out.view_of()[from..p.out.len()])
+    }
+    if node.style() == .Inline { return open_brackets(mut p, o, node, level, after) }
+    let raw = node.raw()
+    put(mut p, raw)
+    if std.bytes.rfind_byte(raw, '\n') is .Some(at) { p.column = chars_in(raw[at + 1..raw.len()]) }
+    .None
+}
+
+priv fn open_brackets(mut p: Printer, o: Outline, node: Node, level: u64, after: u64) -> Option<FormatFrame> {
+    let shape = p.shapes[node.id()]
+    let found = brackets_of(o.b, node, p.shapes)
+    let sort = p.options.sort_keys && found.table
+    let fits = if shape.chars is .Some(chars) { p.column + chars + after <= p.options.width } else { false }
+    put(mut p, if found.table { "{" } else { "[" })
+    if shape.spread || (!found.table && !fits && !found.items.is_empty()) {
+        let note = comment_behind(o.b, found.open)
+        put_comment_behind(mut p, o, note)
+        let from = if note is .Some(span) { span.end } else { found.open }
+        let sec = section_of(o, from, found.items, found.close, sort)
+        let mode: LineMode = if found.table { .InlineTable } else { .Array }
+        let quiet = true
+        put_notes(mut p, o, sec.head.view_of(), level + 1, mut quiet)
+        return .Some(.Lines(LinesFrame {
+            section: move sec,
+            level: level + 1,
+            mode: mode,
+            next: 0,
+            quiet: quiet,
+            in_child: false,
+            close_bracket: if found.table { '}' } else { ']' },
+        }))
+    }
+    if !found.items.is_empty() {
+        if sort { found.items.sort_by { one, other => name_order(o, one.id, other.id) } }
+        if found.table { put(mut p, " ") }
+        return .Some(.Flat { items: move found.items, level: level, table: found.table, after: after, next: 0 })
+    }
+    put(mut p, if found.table { "}" } else { "]" })
+    .None
+}
+
+/// Writes a header with the comments that lead to it and everything up to the next one, or the top of
+/// the document.
+priv fn put_section(mut p: Printer, o: Outline, header: Option<u64>) {
+    let first: u64 = 0
+    let from = body_start(o.b)
+    if header is .Some(at) {
+        let item = o.items[at]
+        let node = node_at(o, item.id)
+        let (notes, _) = notes_in(o.b, gap_before(o, at).lead, item.start)
+        let apart = true
+        for note in notes {
+            put_line(mut p, 0, apart)
+            put_comment(mut p, o, note.span)
+            apart = false
+        }
+        put_line(mut p, 0, apart)
+        let element = if node.parent() is .Some(up) { up.is_array() } else { false }
+        push_header(mut p.out, node, [], element)
+        let note = comment_behind(o.b, item.end)
+        put_comment_behind(mut p, o, note)
+        from = if note is .Some(span) { span.end } else { item.end }
+        first = at + 1
+    }
+    let stop = section_stop(o, first)
+    let section = section_of(o, from, o.items.view_of()[first..stop], gap_before(o, stop).lead, p.options.sort_keys)
+    put_lines(mut p, o, move section, 0, .Section)
+}
+
+/// Writes the sections of everything below a table, sorted by key. `places` leads from the number of a
+/// table to its header item, counted from 1.
+priv fn put_tables(mut p: Printer, o: Outline, places: Vec<u64>, root: u64) {
+    let stack: Vec<u64> = [root]
+    while stack.try_pop() is .Some(table) {
+        if table != root && places[table] > 0 { put_section(mut p, o, .Some(places[table] - 1)) }
+        let node = node_at(o, table)
+        let ids: Vec<u64> = []
+        for i in 0..node.len() { if node.at(i) is .Some(child) { if !has_own_text(child) { ids.push(child.id()) } } }
+        if node.is_table() { ids.sort_by { one, other => std.bytes.cmp(node_at(o, one).key_bytes() ?? "", node_at(o, other).key_bytes() ?? "") } }
+        let i = ids.len()
+        while i > 0 {
+            i -= 1
+            stack.push(ids[i])
+        }
+    }
+}

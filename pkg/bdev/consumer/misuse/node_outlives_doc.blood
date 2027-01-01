@@ -1,0 +1,14 @@
+// A TOML node borrows its document and cannot outlive it.
+namespace misuse
+
+fn root() -> bloodytoml.Node fails { bloodytoml.Error } {
+    let doc = bloodytoml.parse("a = 1\n")?
+    doc.root() //~ view_escapes
+}
+//~ fixed
+namespace misuse
+
+fn count() -> u64 fails { bloodytoml.Error } {
+    let doc = bloodytoml.parse("a = 1\n")?
+    doc.root().len()
+}

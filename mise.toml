@@ -1,0 +1,28 @@
+# This file belongs to the project. Template updates never change it,
+# so add your own tools and tasks here.
+[tools]
+"github:anomalyco/blood" = "0.0.30"
+"github:anveld-dev/bandage" = "0.3.2"
+
+[tasks]
+# Add project tasks here. Shared defaults live in .mise/config.toml.
+
+[tasks.integration]
+description = "Install bloodytoml and bloodytoml_testkit in clean folders, test from a Git tag, and check negative compile cases"
+run = "sh pkg/bdev/consumer/verify.sh"
+
+[tasks.verify-consumers]
+description = "Alias for integration consumer verification"
+run = "sh pkg/bdev/consumer/verify.sh"
+
+[tasks.fuzz]
+description = "Check every TOML rule on generated texts in release mode. Pass texts per rule: mise run fuzz 20000"
+run = "sh pkg/bdev/rules/fuzz.sh"
+
+[tasks.bench]
+description = "Benchmark bloodytoml reading and value operations against Blood's toml package"
+run = "blood bench"
+
+[tasks.verify]
+description = "Run the full gate and isolated consumer verification"
+run = [{ task = "gate" }, { task = "integration" }]

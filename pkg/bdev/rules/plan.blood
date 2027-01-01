@@ -1,0 +1,208 @@
+/// Draws what a text holds and how each table in it will be written. `maker.blood` writes it.
+namespace bloodytoml_rules
+
+/// How a value, an array or a table is written.
+@derive(Copy, Eq, Show)
+priv enum Shape {
+    /// No array and no table.
+    Plain
+    /// `[1]` or `{ a = 1 }`
+    Inline
+    /// A table with a header of its own, an element of `[[a]]`, or the document.
+    Header
+    /// A table that only the headers of tables inside it name.
+    Implicit
+    /// A table that keys with dots make.
+    Dotted
+    /// An array that `[[a]]` makes.
+    List
+}
+
+/// One value, array or table before it has a place in the text.
+priv struct Twig {
+    priv shape: Shape
+    priv array: bool = false
+    /// Empty for elements of an array.
+    priv key: str = ""
+    priv parent: u64 = 0
+    priv children: Vec<u64> = []
+    /// Its number in the text, 0 as long as nothing named it.
+    priv item: u64 = 0
+}
+
+/// Everything a text holds, the document itself first.
+priv struct Plan {
+    priv twigs: Vec<Twig>
+    /// How many more there may be. A table that needs a child still gets one.
+    priv left: u64
+}
+
+priv const DEEPEST: u64 = 12
+
+/// Draws up to about `size` values.
+priv fn draw_plan(mut t: std.Tape, size: u64) -> Plan {
+    let plan = Plan { twigs: [Twig { shape: .Header }], left: size }
+    // Tables with many keys are found through an index, so one text in eight has such a table.
+    if t.pick(8) == 0 { widen(mut t, mut plan) }
+    fill(mut t, mut plan, 0, 0, false)
+    plan
+}
+
+/// Puts one table with many keys into the document, or makes the document one.
+priv fn widen(mut t: std.Tape, mut plan: Plan) {
+    let shapes: [Shape; 4] = [.Header, .Dotted, .Inline, .Header]
+    let table: u64 = 0
+    if t.pick(3) > 0 {
+        table = plan.twigs.len()
+        plan.twigs.push(Twig { shape: shapes[t.pick(4)], key: draw_name(mut t) })
+        plan.twigs[0].children.push(table)
+    }
+    let count = if t.pick(4) == 0 { 250 + t.pick(20) } else { 7 + t.pick(40) }
+    for i in 0..count {
+        plan.twigs.push(Twig { shape: .Plain, key: "k${i}", parent: table })
+        plan.twigs[table].children.push(plan.twigs.len() - 1)
+    }
+}
+
+/// Gives a table or an array its children, and those theirs. `boxed`: inside of brackets or braces.
+priv fn fill(mut t: std.Tape, mut plan: Plan, id: u64, depth: u64, boxed: bool) {
+    let shape = plan.twigs[id].shape
+    let array = plan.twigs[id].array
+    let needed: u64 = if shape == .Implicit || shape == .Dotted || shape == .List { 1 } else { 0 }
+    let wanted = needed + t.pick(if shape == .List { 3 } else if id == 0 { 8 } else { 5 })
+    for i in 0..wanted {
+        let tired = plan.left == 0 || depth >= DEEPEST
+        if tired && i >= needed { break }
+        let child = Twig { shape: .Plain, parent: id }
+        if shape == .List {
+            child.shape = .Header
+        } else if array {
+            if !tired && t.pick(4) == 0 { child.shape = .Inline }
+        } else {
+            child.shape = draw_shape(mut t, ChildSlot { table: shape, first: i == 0, boxed: boxed, tired: tired })
+            child.key = unused_name(mut t, plan, id)
+        }
+        child.array = child.shape == .List || (child.shape == .Inline && t.bool())
+        plan.left -= if plan.left > 0 { 1 } else { 0 }
+        plan.twigs.push(child)
+        let next = plan.twigs.len() - 1
+        plan.twigs[id].children.push(next)
+    }
+    // A wide table has children already, and they need theirs as well.
+    for i in 0..plan.twigs[id].children.len() {
+        let child = plan.twigs[id].children[i]
+        if plan.twigs[child].shape != .Plain && plan.twigs[child].children.is_empty() {
+            fill(mut t, mut plan, child, depth + 1, boxed || plan.twigs[child].shape == .Inline)
+        }
+    }
+}
+
+@derive(Copy)
+priv struct ChildSlot {
+    priv table: Shape
+    priv first: bool
+    priv boxed: bool
+    priv tired: bool
+}
+
+/// Which shape a child may have depends on how its table is written.
+priv fn draw_shape(mut t: std.Tape, slot: ChildSlot) -> Shape {
+    if slot.tired { return if slot.table == .Implicit { .Header } else { .Plain } }
+    let pairs: [Shape; 7] = [.Plain, .Plain, .Plain, .Plain, .Inline, .Inline, .Dotted]
+    let headers: [Shape; 6] = [.Header, .Header, .Header, .Implicit, .List, .List]
+    if slot.table == .Implicit { return headers[t.pick(6)] }
+    // Its first key makes a table with dots. Later headers may add tables to it.
+    if slot.boxed || (slot.table == .Dotted && slot.first) || t.pick(5) > 1 { pairs[t.pick(7)] } else { headers[t.pick(6)] }
+}
+
+priv fn unused_name(mut t: std.Tape, plan: Plan, table: u64) -> str {
+    let name = draw_name(mut t)
+    // Keys that differ only in what stands around them, or in upper and lower case, are different.
+    while is_used(plan, table, name) { name.push(if t.bool() { "x" } else { "X" }) }
+    name
+}
+
+priv fn is_used(plan: Plan, table: u64, name: str) -> bool {
+    for i in plan.twigs[table].children { if plan.twigs[i].key == name { return true } }
+    false
+}
+
+/// The tables below `id` that have a header, in an order in which their headers may stand.
+///
+/// `[a.b]` may come before `[a]`, and other tables in between. Only the elements of `[[a]]` keep
+/// their order, and what belongs to an element comes after it and before the next one.
+priv fn draw_order(mut t: std.Tape, plan: Plan, id: u64, tidy: bool) -> Vec<u64> {
+    let streams: Vec<Vec<u64>> = []
+    for child in plan.twigs[id].children {
+        match plan.twigs[child].shape {
+            .Plain | .Inline => ()
+            .Implicit | .Dotted => streams.push(draw_order(mut t, plan, child, tidy))
+            .Header => {
+                streams.push([child])
+                streams.push(draw_order(mut t, plan, child, tidy))
+            }
+            .List => {
+                let all: Vec<u64> = []
+                for element in plan.twigs[child].children {
+                    all.push(element)
+                    all.append_move(draw_order(mut t, plan, element, tidy))
+                }
+                streams.push(all)
+            }
+        }
+    }
+    merged(mut t, streams, tidy)
+}
+
+/// One list with everything from all of them. Each keeps its own order.
+priv fn merged(mut t: std.Tape, lists: Vec<Vec<u64>>, tidy: bool) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let at: Vec<u64> = Vec.filled(lists.len(), 0)
+    let left: u64 = 0
+    for list in lists { left += list.len() }
+    let now = if tidy || left == 0 { 0 } else { t.pick(lists.len()) }
+    while left > 0 {
+        while at[now] >= lists[now].len() { now = (now + 1) % lists.len() }
+        out.push(lists[now][at[now]])
+        at[now] += 1
+        left -= 1
+        if !tidy && t.bool() { now = t.pick(lists.len()) }
+    }
+    out
+}
+
+/// The values that a table gives with `key = value`, also through dots, in any order.
+priv fn draw_pairs(mut t: std.Tape, plan: Plan, id: u64, tidy: bool) -> Vec<u64> {
+    let out: Vec<u64> = []
+    push_pairs(plan, id, mut out)
+    if !tidy {
+        for i in 0..out.len() {
+            let j = i + t.pick(out.len() - i)
+            out.swap(i, j)
+        }
+    }
+    out
+}
+
+priv fn push_pairs(plan: Plan, id: u64, mut out: Vec<u64>) {
+    for child in plan.twigs[id].children {
+        match plan.twigs[child].shape {
+            .Plain | .Inline => out.push(child)
+            .Dotted => push_pairs(plan, child, mut out)
+            .Header | .Implicit | .List => ()
+        }
+    }
+}
+
+/// The parts of the name of `id` below `top`. An element of an array has no name of its own.
+priv fn name_parts(plan: Plan, top: u64, id: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let at = id
+    while at != top {
+        let up = plan.twigs[at].parent
+        if !plan.twigs[up].array { out.push(at) }
+        at = up
+    }
+    out.reverse()
+    out
+}

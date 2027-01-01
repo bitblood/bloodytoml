@@ -1,0 +1,123 @@
+namespace bloodytoml
+
+test "a document and a node as JSON" {
+    let doc = parse("a = 'x\"'\nn = 0xff\nf = 1e3\nyes = true\nday = 1979-05-27 07:32Z\nbad = [inf, -inf, nan]\n[t]\n\"k\\n\" = {}\n[[t.list]]\nz = -0.0\n[[t.list]]\n")?
+    let json = "{\"a\":\"x\\\"\",\"n\":255,\"f\":1e3,\"yes\":true,\"day\":\"1979-05-27T07:32:00Z\",\"bad\":[null,null,null],\"t\":{\"k\\n\":{},\"list\":[{\"z\":-0.0},{}]}}"
+    assert doc.to_json() == json
+    let .Some(list) = doc.root().find("t.list")? else { fail std.NotFound {} }
+    let out = std.bytes.Bytes.new()
+    out.push_str("x")
+    list.to_json_into(mut out)
+    assert text_of(out) == "x[{\"z\":-0.0},{}]"
+    let .Some(n) = doc.root().get("n") else { fail std.NotFound {} }
+    assert n.to_json() == "255"
+    assert parse("")?.to_json() == "{}"
+    // Numbers that JSON writes in another way than TOML.
+    assert parse("a = [+1.5, 1_000.5, +7, 1E+0_5, 1_0]")?.to_json() == "{\"a\":[1.5,1000.5,7,100000.0,10]}"
+}
+
+/// The error for a text that is not a value.
+priv fn json_error(text: str) -> str { if (try Value.from_json(text)) is .Err(e) { "${e}" } else { "" } }
+
+test "a value from JSON" {
+    let text = " { \"a\" : [ 1 , -2.0, 1E5, \"x\\u00e9\\n\", true, { } , [ ] ], \"\" : { \"b.c\" : false , \"none\" : null }, \"d\": \"1979-05-27\" } "
+    assert "${Value.from_json(text)?}"
+        == "{ a = [1, -2.0, 100000.0, \"xé\\n\", true, {}, []], \"\" = { \"b.c\" = false }, d = \"1979-05-27\" }"
+    assert Value.from_json("5")? == .Int(5) && Value.from_json("\"\"")? == .Str("")
+    assert Value.from_json("-9223372036854775808")? == .Int(std.i64.MIN)
+}
+
+test "JSON that TOML cannot say is refused with the name of the place" {
+    assert json_error("null") == "TOML has no word for a value that is not there"
+    assert json_error("{\"a\":{\"b c\":[1,[null]]}}") == "`a.\"b c\"[1][0]`: TOML has no word for a value that is not there"
+    assert json_error("{\"a\":[9223372036854775808]}") == "`a[0]`: the number does not fit 64 bits"
+    assert json_error("{\"a\":{\"b\":-1e400}}") == "`a.b`: the number does not fit 64 bits"
+    assert json_error("{\"a\":1,\"b\":{\"x\":1,\"x\":2}}") == "`b.x`: the key is there twice"
+    let .Err(e) = try Value.from_json("{\"a\": 01}") else { fail std.NotFound {} }
+    assert "${e}" == "this is not JSON from byte 6 on"
+    for text in ["", " ", "{", "[1,]", "{\"a\"}", "nul", "1 2", "{} x", "\"\\x\"", "\"\n\"", "'a'", "+1", ".5", "NaN"] {
+        assert (try Value.from_json(text)) is .Err(EncodeError { kind: .NotJson { .. }, .. })
+    }
+}
+
+test "JSON may be 128 deep" {
+    let deep = "${std.text.repeat("[", 128)}${std.text.repeat("]", 128)}"
+    assert Value.from_json(deep)? is .Array { .. }
+    let .Err(e) = try Value.from_json("[${deep}]") else { fail std.NotFound {} }
+    assert e.kind == .TooDeep { max: 128 }
+}
+
+test "Value.from_json is strict RFC 8259 and catches duplicate keys with null" {
+    // Escaped strings stay strings, never coerced to dates or non-finite floats.
+    assert Value.from_json("\"\\u0031979-05-27\"")? == .Str("1979-05-27")
+    assert Value.from_json("  \"\\u0069nf\"  ")? == .Str("inf")
+    assert Value.from_json("{\"a\": \"\\u006ean\"}")?.get("a") is .Some(v) && v == .Str("nan")
+    // Overflowing exponents fail NumberTooLarge, never turning into NaN or inf.
+    for text in ["1e+09999", "-1e+09999", "1e+00999", "-1e+00999", "  1e+09999  "] {
+        assert (try Value.from_json(text)) is .Err(EncodeError { kind: .NumberTooLarge, .. })
+    }
+    // Duplicate keys with null must still fail DuplicateKey.
+    for text in ["{\"a\": 1, \"a\": null}", "{\"a\": null, \"a\": 1}", "{\"a\": null, \"a\": null}"] {
+        assert (try Value.from_json(text)) is .Err(EncodeError { kind: .DuplicateKey, key: "a" })
+    }
+    // Whitespace before a marked string or large number inside `std.Json` is handled cleanly.
+    let .Some(day) = DateTime.parse("1979-05-27") else { fail std.NotFound {} }
+    assert std.json.decode<Value>(" { \"d\" :  \"\\u0031979-05-27\" } ")?.get("d") is .Some(d) && d == .DateTime(day)
+    assert loose_error("{\"any\":  9223372036854775808}") == "9: a number of 64 bits"
+    assert loose_error("{\"any\":  1e+09999}") == "9: a number of 64 bits"
+}
+
+/// Fields that take any value and a date.
+@derive(std.Json, Eq)
+priv struct Loose {
+    priv any: Value
+    priv day: Option<DateTime>
+    priv many: Vec<Value> = []
+}
+
+test "a value and a date in a type of your own keep what JSON has no word for" {
+    let t = one_of_each()
+    let _ = t.insert("odd", .Array([.Float(std.f64.INFINITY), .Float(-std.f64.INFINITY), .Float(std.f64.NAN), .Float(-std.f64.NAN)]))
+    let _ = t.insert("not a day", .Str("1979-05-27"))
+    let loose = Loose { any: .Table(move t), day: DateTime.parse("07:32:00.5"), many: [.Str("inf"), .Str("\u{0}")] }
+    let text = std.json.encode(loose)
+    assert std.json.decode<Loose>(text)? == loose
+    // Any other reader of JSON sees an ordinary string.
+    let plain = std.json.decode<std.json.Value>(text)?
+    assert plain.get("day")? == .Str("07:32:00.5")
+    assert plain.get("any")?.get("day")? == .Str("1979-05-27")
+    assert plain.get("any")?.get("odd")?.at(1)? == .Str("-inf")
+}
+
+/// What a type says about a text that does not fit, and where.
+priv fn loose_error(text: str) -> str {
+    if (try std.json.decode<Loose>(text)) is .Err(bad) { "${bad.at}: ${bad.expected}" } else { "" }
+}
+
+test "a value or a date that JSON does not have fails like any other type" {
+    assert loose_error("{\"any\":1,\"day\":\"x\"}") == "15: a date or time"
+    assert loose_error("{\"any\":1,\"day\":5}") == "15: a date or time"
+    assert loose_error("{\"day\":null}") == "0: Value"
+    assert loose_error("{\"any\":[1, null]}") == "11: a value other than null"
+    assert loose_error("{\"any\":[1,2}") == "11: `,` or `]`"
+    assert loose_error("{\"any\":{\"a\":1,\"a\":2}}") == "18: a key that is there only once"
+    assert loose_error("{\"any\":9223372036854775808}") == "7: a number of 64 bits"
+    let deep = "${std.text.repeat("[", 127)}${std.text.repeat("]", 127)}"
+    assert loose_error("{\"any\":${deep}}") == ""
+    assert loose_error("{\"any\":[${deep}]}") == "134: at most 128 levels of nesting"
+    // JSON written by somebody else gives a date as an ordinary string.
+    let loose = std.json.decode<Loose>("{\"any\":\"1979-05-27\",\"day\":\"1979-05-27\"}")?
+    assert loose.any == .Str("1979-05-27") && loose.day == DateTime.parse("1979-05-27")
+}
+
+test "any value survives JSON" (seed: u64) {
+    let t = std.tape.fresh(seed)
+    let value = value_from_tape(mut t, 4)
+    let text = std.json.encode(value)
+    assert std.json.decode<Value>(text)? == value
+    assert Value.of(value)? == value
+    // The same document read by the parser of the standard library.
+    let doc = parse("v = ${value}")?
+    let .Some(node) = doc.root().get("v") else { fail std.NotFound {} }
+    let _ = std.json.decode<std.json.Value>(node.to_json())?
+}

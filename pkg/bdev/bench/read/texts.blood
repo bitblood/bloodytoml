@@ -1,0 +1,273 @@
+/// The texts that are read. They are made in code and are the same on every computer and every day.
+namespace bloodytoml_bench
+
+/// A project file as people write it, about 2 KB.
+pub const PROJECT: str = r##"# Settings for building and publishing the weather service.
+[package]
+name = "weather-station"
+version = "2.14.3"
+edition = "2024"
+authors = ["Ana Kovac <ana@example.org>", "Jo Berg <jo@example.org>"]
+description = "Collects readings from many small stations and serves them over HTTP."
+license = "MIT OR Apache-2.0"
+repository = "https://example.org/weather/station"
+keywords = ["weather", "sensors", "time-series"]
+publish = false
+
+[features]
+default = ["http", "metrics"]
+http = []
+metrics = ["dep:prometheus"]
+
+[dependencies]
+serde = { version = "1.0.203", features = ["derive"] }
+tokio = { version = "1.38", features = ["rt-multi-thread", "macros", "net"] }
+axum = "0.7.5"
+tracing = "0.1"
+prometheus = { version = "0.13", optional = true }
+time = { version = "0.3.36", default-features = false, features = ["parsing"] }
+
+[dev-dependencies]
+proptest = "1.5"
+insta = { version = "1.39", features = ["json"] }
+
+[package.metadata.docs]
+all-features = true
+args = ["--cfg", "docsrs"]
+
+[target.'cfg(unix)'.dependencies]
+nix = "0.29"
+
+[[bin]]
+name = "station"
+path = "src/main.rs"
+
+[[bin]]
+name = "replay"
+path = "src/bin/replay.rs"
+required-features = ["http"]
+
+[[test]]
+name = "network"
+path = "tests/network.rs"
+harness = false
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+debug = false
+
+[profile.dev]
+opt-level = 0
+overflow-checks = true
+
+[tool.deploy]
+replicas = 3
+timeout = 2.5           # seconds
+started = 2024-06-01T08:00:00Z
+window = 07:30:00
+limits.memory = 536_870_912
+limits.cpu = 0.75
+regions = [
+    "eu-west-1",        # first, because most stations are here
+    "us-east-1",
+    "ap-south-1",
+]
+
+[tool.deploy.env]
+LOG_LEVEL = "info"
+DATA_DIR = '/var/lib/weather'
+BANNER = """
+Weather station
+ready to serve"""
+
+[tool.deploy.health]
+path = "/ready"
+every = { value = 15, unit = "seconds" }
+expect = [200, 204]
+
+[tool.lint]
+deny = ["warnings", "unsafe-code"]
+"line length" = 100
+"##
+
+/// A small generator of numbers that follow no visible order, always the same ones.
+@derive(Copy)
+priv struct Dice { priv state: u64 }
+
+priv fn dice() -> Dice { Dice { state: 0x2545_F491_4F6C_DD1D } }
+
+/// A number below `limit`.
+priv fn Dice.roll(mut d: Dice, limit: u64) -> u64 {
+    d.state = std.hash.mix64(d.state)
+    d.state % limit
+}
+
+priv const SYLLABLES: [str; 16] = ["ser", "de", "to", "kio", "ring", "hash", "map", "lib", "core", "net", "io", "async", "fmt", "win", "sys", "proc"]
+
+priv fn push_name(mut out: std.bytes.Bytes, mut d: Dice) {
+    for i in 0..1 + d.roll(4) {
+        if i > 0 && d.roll(3) == 0 { out.push_byte('-') }
+        out.push_str(SYLLABLES[d.roll(16)])
+    }
+}
+
+/// What a package manager writes: about 1 MB of tables with strings, one after another.
+pub fn lock_file() -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    let d = dice()
+    out.push_str("# This file is made by a program. Do not edit it by hand.\nversion = 4\n")
+    let digits: [u8] = "0123456789abcdef"
+    while out.len() < 1_000_000 {
+        out.push_str("\n[[package]]\nname = \"")
+        push_name(mut out, mut d)
+        out.push_str("\"\nversion = \"${d.roll(4)}.${d.roll(40)}.${d.roll(200)}\"\n")
+        out.push_str("source = \"registry+https://github.com/rust-lang/crates.io-index\"\nchecksum = \"")
+        for _ in 0..64 { out.push_byte(digits[d.roll(16)]) }
+        out.push_str("\"\n")
+        let needs = d.roll(6)
+        if needs > 0 { out.push_str("dependencies = [\n") }
+        for _ in 0..needs {
+            out.push_str(" \"")
+            push_name(mut out, mut d)
+            out.push_str("\",\n")
+        }
+        if needs > 0 { out.push_str("]\n") }
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Tables inside tables, with every kind of value.
+pub fn nested_tables() -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    let d = dice()
+    for area in ["eu-west", "eu-north", "us-east", "us-west", "ap-south"] {
+        for zone in 0u64..10 {
+            out.push_str("[region.${area}.zone-${zone}]\nenabled = ${zone < 8}\nweight = ${d.roll(100)}.5\n\n")
+            for server in 0u64..12 {
+                out.push_str("[region.${area}.zone-${zone}.server-${server}]\nhost = \"10.${d.roll(256)}.${d.roll(256)}.${d.roll(256)}\"\nport = ${8000 + d.roll(1000)}\n")
+                out.push_str("limits.cpu = 1.5\nlimits.memory = \"${1 + d.roll(64)}GB\"\ntags = [\"web\", \"blue\", \"tier-${d.roll(4)}\"]\n")
+                out.push_str("health = { path = \"/ready\", every = ${5 + d.roll(60)}, retries = 3 }\n\n")
+            }
+        }
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// `values = [ ... ]` with ten of them in a line.
+priv fn list_of(count: u64, mut out: std.bytes.Bytes, push: (mut std.bytes.Bytes, mut Dice) -> ()) {
+    let d = dice()
+    out.push_str("values = [\n")
+    for i in 0..count {
+        out.push_str(if i % 10 == 0 { "    " } else { " " })
+        push(mut out, mut d)
+        out.push_str(if i % 10 == 9 { ",\n" } else { "," })
+    }
+    out.push_str("]\n")
+}
+
+/// 100,000 integers of every length.
+pub fn integers() -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    list_of(100_000, mut out) { mut out, mut d =>
+        if d.roll(5) == 0 { out.push_byte('-') }
+        let bits = 1 + d.roll(62)
+        out.push_u64(d.roll(1 << bits))
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// 100,000 floats: mostly short ones, some with all their digits, some with an exponent.
+pub fn floats() -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    list_of(100_000, mut out) { mut out, mut d =>
+        if d.roll(5) == 0 { out.push_byte('-') }
+        let shape = d.roll(10)
+        if shape == 0 {
+            out.push_str("${d.roll(10)}.${1_000_000_000_000_000 + d.roll(9_000_000_000_000_000)}")
+        } else if shape == 1 {
+            out.push_str("${1 + d.roll(9)}.${d.roll(1000)}e-${d.roll(30)}")
+        } else {
+            out.push_str("${d.roll(2000)}.${d.roll(10_000)}")
+        }
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// 40,000 dates and times in all four forms.
+pub fn dates() -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    list_of(40_000, mut out) { mut out, mut d =>
+        let form = d.roll(4)
+        if form < 3 { out.push_str("${1970 + d.roll(60)}-${10 + d.roll(3)}-${10 + d.roll(19)}") }
+        if form == 1 || form == 2 { out.push_str("T") }
+        if form > 0 { out.push_str("${10 + d.roll(14)}:${10 + d.roll(50)}:${10 + d.roll(50)}") }
+        if form == 2 { out.push_str(if d.roll(2) == 0 { "Z" } else { ".250+02:00" }) }
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// 250 strings of about 4 KB, half of them on many lines.
+pub fn long_strings() -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    for i in 0u64..250 {
+        let line = "The quick brown fox jumps over the lazy dog, again and again, until it is tired."
+        out.push_str("text${i} = ")
+        out.push_str(if i % 2 == 0 { "\"" } else { "'''\n" })
+        for _ in 0..50 {
+            out.push_str(line)
+            out.push_byte(if i % 2 == 0 { ' ' } else { '\n' })
+        }
+        out.push_str(if i % 2 == 0 { "\"\n" } else { "'''\n" })
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// 10,000 strings with an escape after every few letters.
+pub fn escapes() -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    let d = dice()
+    let kinds = ["\\n", "\\\"", "\\\\", "\\t", "\\u00e9", "\\U0001F600"]
+    for i in 0u64..10_000 {
+        out.push_str("line${i} = \"")
+        for _ in 0..8 {
+            push_name(mut out, mut d)
+            out.push_str(kinds[d.roll(6)])
+        }
+        out.push_str("\"\n")
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// One table with 100,000 keys.
+pub fn many_keys() -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    for i in 0..100_000 { out.push_str("${large_key(i)} = ${i}\n") }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Name of key number `i` in the text of [[many_keys]].
+pub fn large_key(i: u64) -> str { "setting-${i * 7919 % 1_000_003}" }
+
+/// 20,000 lines of keys with nine parts.
+pub fn dotted_keys() -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    for i in 0u64..20_000 {
+        out.push_str("service.region-${i / 4000}.zone-${i / 800 % 5}.rack-${i / 100 % 8}.host-${i / 10 % 10}.disk.usage.now.value-${i % 10} = ${i}\n")
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Nine lines of comment for every line with a value.
+pub fn comments() -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    for i in 0u64..1_500 {
+        for _ in 0..3 {
+            out.push_str("# How long to wait for an answer, in seconds. A larger number is safer on a slow line,\n")
+            out.push_str("# a smaller one shows a broken line sooner.\n#\n")
+        }
+        out.push_str("timeout-${i} = ${i}\n")
+    }
+    std.bytes.Bytes.into_vec(move out)
+}

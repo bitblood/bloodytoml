@@ -1,0 +1,39 @@
+namespace bloodytoml_rules
+
+/// The smallest text in which the two readers differ in this way.
+fn example(known: Known) -> Vec<u8> {
+    match known {
+        .ByteOrderMark => std.bytes.of_str("\u{FEFF}")
+        .LineBreaks => std.bytes.of_str("a=\"\"\"b\r\n\"\"\"")
+        .Depth => std.bytes.of_str("a=${"[".repeat(65)}${"]".repeat(65)}")
+    }
+}
+
+/// Whether both read the text and find the same string in it.
+fn same_string(text: [u8]) -> bool {
+    let .Ok(theirs) = try toml.parse_bytes_with(text, .V1_1) else { return false }
+    let .Ok(ours) = try bloodytoml.parse(text) else { return false }
+    let .Table { entries } = theirs else { return true }
+    if entries.is_empty() { return true }
+    let .Str { v } = entries[0].value else { return true }
+    ours.root().get("a") is .Some(a) && a.as_str() == .Some(v.clone())
+}
+
+test "every known difference between the readers is still one" {
+    let all: [Known; 3] = [.ByteOrderMark, .LineBreaks, .Depth]
+    let gone = ""
+    for known in all {
+        let text = example(known)
+        let _ = bloodytoml.parse(text)?
+        if same_string(text) { gone.push("${known} is no difference any more\n") }
+        if both_agree(.Sound, text, .V1_1) is .Some(why) { gone.push("${known} is not allowed for: ${why}\n") }
+    }
+    assert gone == ""
+}
+
+test "both readers read a 3-digit number with negative exponent" {
+    let .Table { entries } = toml.parse_bytes_with("a=100e-1", .V1_1)? else { fail std.NotFound {} }
+    assert entries[0].value is .Float { v } && v == 10.0
+    let ours = bloodytoml.parse("a=100e-1")?
+    assert ours.root().get("a") is .Some(a) && a.as_f64() == .Some(10.0)
+}

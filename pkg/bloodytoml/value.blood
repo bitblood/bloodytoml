@@ -1,0 +1,580 @@
+/// Values that belong to no text: to build, change and write TOML.
+namespace bloodytoml
+
+/// Any TOML value.
+///
+/// Two values are equal when they hold the same, also the same keys in the same order. A float is
+/// compared by its bits, so `-0.0` is not `0.0`. Of a `nan` only the sign counts, because TOML can
+/// write no more of it.
+///
+/// Comparing, showing, sorting, copying and dropping work iteratively with no nesting limit. The
+/// reader stops at 128 anyway, unless [[Options]] says otherwise.
+pub enum Value {
+    Str { value: str }
+    Int { value: i64 }
+    Float { value: f64 }
+    Bool { value: bool }
+    DateTime { value: DateTime }
+    Array { items: Vec<Value> }
+    Table { table: Table }
+}
+
+/// Keys with their values, in the order they were added.
+///
+/// Finding and adding a key takes about the same time however many there are, whoever chose them.
+@sealed
+pub struct Table {
+    priv entries: Vec<Entry>
+    /// Only for more than [[FEW_KEYS]] keys.
+    priv index: Option<Box<KeyIndex>>
+}
+
+/// A key and its value.
+priv struct Entry {
+    priv key: str
+    priv value: Value
+}
+
+impl Eq for Value {
+    fn eq(a: Value, b: Value) -> bool { same_value(a, b) }
+}
+
+impl Eq for Table {
+    fn eq(a: Table, b: Table) -> bool { same_table(a, b) }
+}
+
+@derive(Copy)
+priv struct ValuePair {
+    priv a: view Value
+    priv b: view Value
+}
+
+priv fn same_scalar(a: Value, b: Value) -> bool {
+    match a {
+        .Str { value: x } => if b is .Str { value: y } { x == y } else { false }
+        .Int { value: x } => if b is .Int { value: y } { x == y } else { false }
+        .Bool { value: x } => if b is .Bool { value: y } { x == y } else { false }
+        .DateTime { value: x } => if b is .DateTime { value: y } { x == y } else { false }
+        .Float { value: x } => if b is .Float { value: y } { float_bits(x) == float_bits(y) } else { false }
+        .Array { .. } | .Table { .. } => false
+    }
+}
+
+priv fn same_value(a: Value, b: Value) -> bool {
+    if !(a is .Array { .. } | .Table { .. }) { return same_scalar(a, b) }
+    let stack: Vec<ValuePair> = [ValuePair { a: a, b: b }]
+    while stack.try_pop() is .Some(pair) {
+        match pair.a {
+            .Array { items: x } => {
+                let .Array { items: y } = pair.b else { return false }
+                if x.len() != y.len() { return false }
+                for i in 0..x.len() { stack.push(ValuePair { a: x[i], b: y[i] }) }
+            }
+            .Table { table: x } => {
+                let .Table { table: y } = pair.b else { return false }
+                if x.entries.len() != y.entries.len() { return false }
+                for i in 0..x.entries.len() {
+                    if x.entries[i].key != y.entries[i].key { return false }
+                    stack.push(ValuePair { a: x.entries[i].value, b: y.entries[i].value })
+                }
+            }
+            .Str { .. } | .Int { .. } | .Bool { .. } | .DateTime { .. } | .Float { .. } => {
+                if !same_scalar(pair.a, pair.b) { return false }
+            }
+        }
+    }
+    true
+}
+
+priv fn same_table(a: Table, b: Table) -> bool {
+    if a.entries.len() != b.entries.len() { return false }
+    for i in 0..a.entries.len() {
+        if a.entries[i].key != b.entries[i].key { return false }
+        if !same_value(a.entries[i].value, b.entries[i].value) { return false }
+    }
+    true
+}
+
+/// The bits TOML can write: every `nan` counts as the one with the same sign.
+priv fn float_bits(number: f64) -> u64 {
+    let bits = std.f64.to_bits(number)
+    if !number.is_nan() { return bits }
+    std.f64.to_bits(std.f64.NAN) | (bits & std.f64.SIGN)
+}
+
+pub fn Value.kind(v: Value) -> Kind {
+    match v {
+        .Str { .. } => .Str
+        .Int { .. } => .Int
+        .Float { .. } => .Float
+        .Bool { .. } => .Bool
+        .DateTime { .. } => .DateTime
+        .Array { .. } => .Array
+        .Table { .. } => .Table
+    }
+}
+
+/// Bytes of a string. Nothing for other kinds.
+pub fn Value.as_str_bytes(v: Value) -> Option<[u8]> from { v } {
+    if v is .Str { value } { .Some(value) } else { .None }
+}
+
+/// A string. Nothing for other kinds.
+pub fn Value.as_str(v: Value) -> Option<str> { if v is .Str { value } { .Some(value.clone()) } else { .None } }
+
+pub fn Value.as_bool(v: Value) -> Option<bool> { if v is .Bool { value } { .Some(value) } else { .None } }
+
+pub fn Value.as_i64(v: Value) -> Option<i64> { if v is .Int { value } { .Some(value) } else { .None } }
+
+/// An integer that is not negative.
+pub fn Value.as_u64(v: Value) -> Option<u64> {
+    let number = v.as_i64()?
+    if number >= 0 { .Some(number.to_u64()) } else { .None }
+}
+
+/// A float, or an integer that a float can hold exactly.
+pub fn Value.as_f64(v: Value) -> Option<f64> {
+    if v is .Float { value } { return .Some(value) }
+    let number = v.as_i64()?
+    let exact: i64 = 9_007_199_254_740_992
+    if number >= -exact && number <= exact { .Some(number.to_f64()) } else { .None }
+}
+
+/// A date, a time or both. Nothing for other kinds.
+pub fn Value.as_datetime(v: Value) -> Option<DateTime> { if v is .DateTime { value } { .Some(value) } else { .None } }
+
+/// Elements of an array or keys of a table. 0 for everything else.
+pub fn Value.len(v: Value) -> u64 {
+    match v {
+        .Array { items } => items.len()
+        .Table { table } => table.len()
+        .Str { .. } | .Int { .. } | .Float { .. } | .Bool { .. } | .DateTime { .. } => 0
+    }
+}
+
+/// The element of an array, or the value of a table's key, by its place.
+pub fn Value.at(v: Value, index: u64) -> Option<view Value> from { v } {
+    match v {
+        .Array { items } => items.get_view(index)
+        .Table { table } => if index < table.entries.len() { .Some(table.entries[index].value) } else { .None }
+        .Str { .. } | .Int { .. } | .Float { .. } | .Bool { .. } | .DateTime { .. } => .None
+    }
+}
+
+/// The value of `key` in this table. For a name with dots see [[Value.find]].
+pub fn Value.get(v: Value, key: str) -> Option<view Value> from { v } {
+    if v is .Table { table } { .Some(table.entries[place_of_key(table, key)?].value) } else { .None }
+}
+
+/// The value at the end of a name with dots, such as `server.ports[2]`. Nothing when there is none.
+/// Fails with [[ErrorKind]] `BadName` when the name is not written right, at its place in the name.
+pub fn Value.find(v: Value, name: str) -> Option<view Value> from { v } fails { Error } {
+    let steps = steps_of(name) catch { BadName { at } => fail name_error(name, at) }
+    let at: view Value = v
+    for i in 0..steps.len() {
+        let .Some(next) = value_step(at, steps[i]) else { return .None }
+        at = next
+    }
+    .Some(at)
+}
+
+/// The value at the end of a name with dots, see [[Value.find]].
+pub fn Table.find(t: Table, name: str) -> Option<view Value> from { t } fails { Error } {
+    let steps = steps_of(name) catch { BadName { at } => fail name_error(name, at) }
+    let .Key { name: key } = steps[0] else { return .None }
+    let .Some(first) = t.get(key) else { return .None }
+    let at: view Value = first
+    for i in 1..steps.len() {
+        let .Some(next) = value_step(at, steps[i]) else { return .None }
+        at = next
+    }
+    .Some(at)
+}
+
+priv fn value_step(v: Value, step: Step) -> Option<view Value> from { v } {
+    match step {
+        .Key { name } => v.get(name)
+        .Index { index } => {
+            if !(v is .Array { .. }) { return .None }
+            let count = index.unsigned_abs()
+            if index >= 0 { return v.at(count) }
+            if count > v.len() { .None } else { v.at(v.len() - count) }
+        }
+    }
+}
+
+priv fn name_error(name: str, at: u64) -> Error {
+    let place = place_at(name, at)
+    Error { kind: .BadName, key: text_of(name), line: place.line, column: place.column, offset: at }
+}
+
+/// Changes the table under this value in place. Answers whether there is one.
+pub fn Value.modify_table(mut v: Value, change: (mut Table) -> ()) -> bool {
+    if !(v is .Table { .. }) { return false }
+    match move std.mem.replace(mut v, .Bool(false)) {
+        .Table { table } => {
+            let own = move table
+            change(mut own)
+            v = .Table(move own)
+        }
+        other => v = move other
+    }
+    true
+}
+
+/// Changes the elements of the array under this value in place. Answers whether there is one.
+pub fn Value.modify_array(mut v: Value, change: (mut Vec<Value>) -> ()) -> bool {
+    if !(v is .Array { .. }) { return false }
+    match move std.mem.replace(mut v, .Bool(false)) {
+        .Array { items } => {
+            let own = move items
+            change(mut own)
+            v = .Array(move own)
+        }
+        other => v = move other
+    }
+    true
+}
+
+priv fn show_value_str(v: Value) -> str {
+    let line = std.bytes.Bytes.new()
+    push_inline(mut line, v)
+    line.into_str_lossy()
+}
+
+priv fn show_table_str(t: Table) -> str {
+    let line = std.bytes.Bytes.new()
+    push_inline_table(mut line, t)
+    line.into_str_lossy()
+}
+
+/// One line of TOML, the way the value stands after `=`.
+impl Show for Value {
+    fn show(v: Value, mut out: str) {
+        out.push(show_value_str(v))
+    }
+}
+
+/// One line of TOML: `{ a = 1 }`. For a whole document see [[emit]].
+impl Show for Table {
+    fn show(t: Table, mut out: str) {
+        out.push(show_table_str(t))
+    }
+}
+
+pub fn Table.new() -> Table { Table { entries: [], index: .None } }
+
+pub fn Table.len(t: Table) -> u64 { t.entries.len() }
+
+pub fn Table.is_empty(t: Table) -> bool { t.entries.is_empty() }
+
+pub fn Table.contains(t: Table, key: str) -> bool { place_of_key(t, key).is_some() }
+
+/// The value of `key`.
+pub fn Table.get(t: Table, key: str) -> Option<view Value> from { t } {
+    .Some(t.entries[place_of_key(t, key)?].value)
+}
+
+/// The key at a place, counted from 0.
+pub fn Table.key_at(t: Table, index: u64) -> Option<view str> from { t } {
+    if index < t.entries.len() { .Some(t.entries[index].key) } else { .None }
+}
+
+/// The value at a place, counted from 0.
+pub fn Table.value_at(t: Table, index: u64) -> Option<view Value> from { t } {
+    if index < t.entries.len() { .Some(t.entries[index].value) } else { .None }
+}
+
+/// Adds `key` at the end, or gives it another value in its old place. Answers the old value.
+pub fn Table.insert(mut t: Table, move key: str, move value: Value) -> Option<Value> {
+    let hash = if t.index.is_some() { value_hash(key) } else { 0 }
+    if place_of_hashed(t, key, hash) is .Some(at) { return .Some(std.mem.replace(mut t.entries[at].value, move value)) }
+    t.entries.push(Entry { key: move key, value: move value })
+    if move std.mem.take(mut t.index) is .Some(index) {
+        let inside = index.view_of_mut()
+        add_to_index(mut inside[0], t.entries, hash)
+        t.index = .Some(move index)
+    } else if t.entries.len() > FEW_KEYS {
+        index_keys(mut t)
+    }
+    .None
+}
+
+/// Takes `key` out and answers its value. All later keys move up, so this takes longer the more there
+/// are. To take out many keys use [[Table.retain]].
+pub fn Table.remove(mut t: Table, key: str) -> Option<Value> {
+    let entry = t.entries.try_remove(place_of_key(t, key)?)?
+    index_keys(mut t)
+    .Some(move entry.value)
+}
+
+/// Keeps the keys for which `keep` answers true, in their order. When `keep` fails, all stay.
+pub fn Table.retain(mut t: Table, keep: (str, Value) -> bool fails E) fails E {
+    let stays: Vec<bool> = Vec.with_capacity(t.len())
+    for i in 0..t.len() { stays.push(keep(t.entries[i].key, t.entries[i].value)?) }
+    let kept: u64 = 0
+    for i in 0..stays.len() {
+        if !stays[i] { continue }
+        if i != kept { t.entries.swap(i, kept) }
+        kept += 1
+    }
+    t.entries.truncate(kept)
+    index_keys(mut t)
+}
+
+/// Changes the value of `key` in place. Answers whether the key is there.
+///
+///     config.modify("server") { mut v =>
+///         let _ = v.modify_table { mut server => let _ = server.insert("port", .Int(80)) }
+///     }
+pub fn Table.modify(mut t: Table, key: str, change: (mut Value) -> () fails E) -> bool fails E {
+    let .Some(at) = place_of_key(t, key) else { return false }
+    change(mut t.entries[at].value)?
+    true
+}
+
+/// One container moved out of its parent while [[Table.sort_keys]] visits its children.
+priv enum SortFrame {
+    Table { entries: Vec<Entry>, next: u64 }
+    Array { items: Vec<Value>, next: u64 }
+}
+
+/// Moves a nested table or array out of `slot` into a new frame, leaving a placeholder behind.
+priv fn take_sort_frame(mut slot: Value) -> Option<SortFrame> {
+    if !(slot is .Table { .. } | .Array { .. }) { return .None }
+    match move std.mem.replace(mut slot, .Bool(false)) {
+        .Table { table } => .Some(.Table { entries: move table.entries, next: 0 })
+        .Array { items } => .Some(.Array { items: move items, next: 0 })
+        other => {
+            slot = move other
+            .None
+        }
+    }
+}
+
+/// Steps the top container by one child. Answers the updated frame and `.Some(child)` to descend.
+priv fn next_sort_child(move frame: SortFrame) -> (SortFrame, Option<SortFrame>) {
+    match move frame {
+        .Table { entries, next } => {
+            let own = move entries
+            let i = next
+            while i < own.len() {
+                if take_sort_frame(mut own[i].value) is .Some(child) {
+                    return (.Table { entries: move own, next: i + 1 }, .Some(move child))
+                }
+                i += 1
+            }
+            (.Table { entries: move own, next: i }, .None)
+        }
+        .Array { items, next } => {
+            let own = move items
+            let i = next
+            while i < own.len() {
+                if take_sort_frame(mut own[i]) is .Some(child) {
+                    return (.Array { items: move own, next: i + 1 }, .Some(move child))
+                }
+                i += 1
+            }
+            (.Array { items: move own, next: i }, .None)
+        }
+    }
+}
+
+/// Restores a finished child into the slot its parent vacated at `next - 1`.
+priv fn put_sort_back(move parent: SortFrame, move value: Value) -> SortFrame {
+    match move parent {
+        .Table { entries, next } => {
+            let own = move entries
+            own[next - 1].value = move value
+            .Table { entries: move own, next: next }
+        }
+        .Array { items, next } => {
+            let own = move items
+            own[next - 1] = move value
+            .Array { items: move own, next: next }
+        }
+    }
+}
+
+/// Sorts the keys by their bytes, in this table and in all tables inside it.
+pub fn Table.sort_keys(mut t: Table) {
+    let stack: Vec<SortFrame> = [.Table { entries: std.mem.take(mut t.entries), next: 0 }]
+    loop {
+        let top = stack.len() - 1
+        let frame = stack.pop() catch { NotFound {} => return () }
+        let (frame, maybe_child) = next_sort_child(move frame)
+        if move maybe_child is .Some(child) {
+            stack.push(move frame)
+            stack.push(move child)
+            continue
+        }
+        let finished: Value = match move frame {
+            .Table { entries, .. } => {
+                let own = move entries
+                own.sort_unstable_by { a, b => std.bytes.cmp(a.key, b.key) }
+                .Table(table_of(move own))
+            }
+            .Array { items, .. } => .Array(move items)
+        }
+        if top == 0 {
+            if move finished is .Table { table } { t = move table }
+            return ()
+        }
+        let parent = stack.pop() catch { NotFound {} => return () }
+        stack.push(put_sort_back(move parent, move finished))
+    }
+}
+
+/// The document as values of its own. Work grows with the number of nodes.
+pub fn Doc.to_table(doc: Doc) -> Table {
+    if move doc.root().to_value() is .Table { table } { move table } else { Table.new() }
+}
+
+/// An array or table that is being filled, and which child comes next.
+priv struct Filling {
+    priv id: u64
+    priv next: u64
+    /// Of a table. The value that comes next is put into the last one.
+    priv entries: Vec<Entry>
+    /// Of an array.
+    priv items: Vec<Value>
+}
+
+priv fn Filling.new(n: Node) -> Filling {
+    let filling = Filling { id: n.id(), next: 0, entries: [], items: [] }
+    if n.is_table() { filling.entries = Vec.with_capacity(n.len()) } else { filling.items = Vec.with_capacity(n.len()) }
+    filling
+}
+
+/// This node and all below it as a value of its own. Work grows with their number.
+pub fn Node.to_value(n: Node) -> Value {
+    if !(n.is_array() || n.is_table()) { return plain_value(n) }
+    // Open arrays and tables from the outside in, so that a deep document needs no deep calls.
+    let open: Vec<Filling> = [Filling.new(n)]
+    loop {
+        let top = open.len() - 1
+        let at = n.node(open[top].id) ?? n
+        if at.at(open[top].next) is .Some(child) {
+            open[top].next += 1
+            let deeper = child.is_array() || child.is_table()
+            let value = if deeper { Value.Bool(false) } else { plain_value(child) }
+            if child.key_bytes() is .Some(key) {
+                open[top].entries.push(Entry { key: text_of(key), value: move value })
+            } else if !deeper {
+                open[top].items.push(move value)
+            }
+            if deeper { open.push(Filling.new(child)) }
+            continue
+        }
+        let .Some(full) = open.try_pop() else { return .Bool(false) }
+        let whole = if at.is_table() { Value.Table(table_of(move full.entries)) } else { Value.Array(move full.items) }
+        if top == 0 { return whole }
+        let last = open[top - 1].entries.len()
+        if last > 0 { open[top - 1].entries[last - 1].value = move whole } else { open[top - 1].items.push(move whole) }
+    }
+}
+
+/// Everything but an array or a table.
+priv fn plain_value(n: Node) -> Value {
+    if n.as_str() is .Some(text) { return .Str(text) }
+    if n.as_i64() is .Some(number) { return .Int(number) }
+    if n.as_f64() is .Some(number) { return .Float(number) }
+    if n.as_datetime() is .Some(moment) { return .DateTime(moment) }
+    .Bool(n.as_bool() ?? false)
+}
+
+/// A table of keys that are all different.
+priv fn table_of(move entries: Vec<Entry>) -> Table {
+    let t = Table { entries: move entries, index: .None }
+    index_keys(mut t)
+    t
+}
+
+/// A table with more keys than this has an index. Fewer are compared one by one.
+priv const FEW_KEYS: u64 = 8
+
+/// How far from its first seat a key may sit.
+priv const REACH: u64 = 32
+
+/// Finds the place of a key by its hash.
+///
+/// Honest keys take a few steps. A stranger can choose keys that all want the same seat, so a key sits
+/// at most [[REACH]] steps from there, and one that finds no seat goes to a sorted map.
+priv struct KeyIndex {
+    /// Of every key, in the order of the keys.
+    priv hashes: Vec<u32>
+    /// Places of keys, counted from 1. 0 is a free seat. At least half of the seats are free.
+    priv seats: Vec<u32>
+    priv rest: std.BTreeMap<str, u32>
+}
+
+priv fn value_hash(key: [u8]) -> u32 { (std.hash.xxh64(key, 0) & 0xFFFF_FFFF).to_u32() }
+
+priv fn place_of_key(t: Table, key: str) -> Option<u64> {
+    place_of_hashed(t, key, if t.index.is_some() { value_hash(key) } else { 0 })
+}
+
+/// `hash` only counts when there is an index.
+priv fn place_of_hashed(t: Table, key: str, hash: u32) -> Option<u64> {
+    if t.index is .Some(index) { return find_in_index(index.view(), t.entries, key, hash) }
+    for i in 0..t.entries.len() { if t.entries[i].key == key { return .Some(i) } }
+    .None
+}
+
+/// Makes the index anew, or none for a few keys.
+priv fn index_keys(mut t: Table) {
+    if t.entries.len() <= FEW_KEYS {
+        t.index = .None
+        return ()
+    }
+    let index = empty_index()
+    index.hashes = Vec.with_capacity(t.entries.len())
+    for i in 0..t.entries.len() { index.hashes.push(value_hash(t.entries[i].key)) }
+    index.seat_all(t.entries)
+    t.index = .Some(Box.new(move index))
+}
+
+priv fn empty_index() -> KeyIndex { KeyIndex { hashes: [], seats: [], rest: std.BTreeMap.new() } }
+
+priv fn find_in_index(x: KeyIndex, entries: [Entry], key: str, hash: u32) -> Option<u64> {
+    if x.seats.is_empty() { return .None }
+    let mask = x.seats.len() - 1
+    for step in 0..REACH {
+        let seat = x.seats[(hash.to_u64() + step) & mask]
+        if seat == 0 { return .None }
+        let at = (seat - 1).to_u64()
+        if x.hashes[at] == hash && entries[at].key == key { return .Some(at) }
+    }
+    if x.rest.get_view(key) is .Some(at) { .Some(at.to_u64()) } else { .None }
+}
+
+/// Adds the last key, which was not there before.
+priv fn add_to_index(mut x: KeyIndex, entries: [Entry], hash: u32) {
+    x.hashes.push(hash)
+    if x.hashes.len() * 2 > x.seats.len() {
+        x.seat_all(entries)
+    } else {
+        x.seat(entries[entries.len() - 1].key, entries.len() - 1)
+    }
+}
+
+/// Gives every key a seat, in a list that is large enough.
+priv fn KeyIndex.seat_all(mut x: KeyIndex, entries: [Entry]) {
+    let size: u64 = 32
+    while size < x.hashes.len() * 2 { size = size * 2 }
+    x.seats = Vec.filled(size, 0)
+    x.rest.clear()
+    for i in 0..entries.len() { x.seat(entries[i].key, i) }
+}
+
+priv fn KeyIndex.seat(mut x: KeyIndex, key: str, at: u64) {
+    let mask = x.seats.len() - 1
+    let first = x.hashes[at].to_u64()
+    for step in 0..REACH {
+        if x.seats[(first + step) & mask] == 0 {
+            x.seats[(first + step) & mask] = at.to_u32() + 1
+            return ()
+        }
+    }
+    x.rest.insert(key.clone(), at.to_u32())
+}

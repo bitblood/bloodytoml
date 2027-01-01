@@ -1,0 +1,16 @@
+// A TOML document cannot be reparsed while a node still borrows it.
+namespace misuse
+
+fn reparsed(mut doc: bloodytoml.Doc) -> u64 fails { bloodytoml.Error } {
+    let root = doc.root()
+    doc.parse_into("b = 2\n")? //~ live_view
+    root.len()
+}
+//~ fixed
+namespace misuse
+
+fn reparsed(mut doc: bloodytoml.Doc) -> u64 fails { bloodytoml.Error } {
+    let first = doc.root().len()
+    doc.parse_into("b = 2\n")?
+    first + doc.root().len()
+}

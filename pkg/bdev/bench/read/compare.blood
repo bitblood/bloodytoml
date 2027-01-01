@@ -1,0 +1,32 @@
+/// The same texts read by Blood's own `toml` package, to compare: `blood bench -k rival`.
+namespace bloodytoml_bench
+
+/// Makes a value of the whole text. This package cannot use its memory again.
+priv fn rival(mut b: std.perf.Bencher, text: [u8]) -> u64 {
+    b.set_bytes_per_iter(text.len())
+    let keys: u64 = 0
+    while b.step() { if (try toml.parse_bytes(text)) is .Ok(.Table { entries }) { keys += entries.len() } }
+    keys
+}
+
+pub fn bench_rival_project(mut b: std.perf.Bencher) -> u64 { rival(mut b, PROJECT) }
+
+pub fn bench_rival_lock_file(mut b: std.perf.Bencher) -> u64 { rival(mut b, lock_file()) }
+
+pub fn bench_rival_nested_tables(mut b: std.perf.Bencher) -> u64 { rival(mut b, nested_tables()) }
+
+pub fn bench_rival_integers(mut b: std.perf.Bencher) -> u64 { rival(mut b, integers()) }
+
+pub fn bench_rival_floats(mut b: std.perf.Bencher) -> u64 { rival(mut b, floats()) }
+
+pub fn bench_rival_dates(mut b: std.perf.Bencher) -> u64 { rival(mut b, dates()) }
+
+pub fn bench_rival_long_strings(mut b: std.perf.Bencher) -> u64 { rival(mut b, long_strings()) }
+
+pub fn bench_rival_escapes(mut b: std.perf.Bencher) -> u64 { rival(mut b, escapes()) }
+
+pub fn bench_rival_many_keys(mut b: std.perf.Bencher) -> u64 { rival(mut b, many_keys()) }
+
+pub fn bench_rival_dotted_keys(mut b: std.perf.Bencher) -> u64 { rival(mut b, dotted_keys()) }
+
+pub fn bench_rival_comments(mut b: std.perf.Bencher) -> u64 { rival(mut b, comments()) }

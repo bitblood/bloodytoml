@@ -1,0 +1,112 @@
+/// How fast `bloodytoml` reads: `blood bench -k again`, `-k fresh`, `-k view`, `-k get`, `-k walk`.
+namespace bloodytoml_bench
+
+/// Reads into the same document each time, so its memory is used again.
+priv fn again(mut b: std.perf.Bencher, text: [u8]) -> u64 {
+    b.set_bytes_per_iter(text.len())
+    let doc = bloodytoml.Doc.new()
+    let nodes: u64 = 0
+    while b.step() { nodes += if (try doc.parse_into(text)).is_ok() { doc.node_count() } else { 0 } }
+    nodes
+}
+
+/// Makes a new document each time.
+priv fn fresh(mut b: std.perf.Bencher, text: [u8]) -> u64 {
+    b.set_bytes_per_iter(text.len())
+    let nodes: u64 = 0
+    while b.step() { nodes += if (try bloodytoml.parse(text)) is .Ok(doc) { doc.node_count() } else { 0 } }
+    nodes
+}
+
+/// Reads into the same scratch arena each time and does not copy the text.
+priv fn view_again(mut b: std.perf.Bencher, text: [u8]) -> u64 {
+    b.set_bytes_per_iter(text.len())
+    let scratch = bloodytoml.Scratch.new()
+    let keys: u64 = 0
+    while b.step() { keys += if (try scratch.parse_view(text)) is .Ok(root) { root.len() } else { 0 } }
+    keys
+}
+
+pub fn bench_again_project(mut b: std.perf.Bencher) -> u64 { again(mut b, PROJECT) }
+
+pub fn bench_again_lock_file(mut b: std.perf.Bencher) -> u64 { again(mut b, lock_file()) }
+
+pub fn bench_again_nested_tables(mut b: std.perf.Bencher) -> u64 { again(mut b, nested_tables()) }
+
+pub fn bench_again_integers(mut b: std.perf.Bencher) -> u64 { again(mut b, integers()) }
+
+pub fn bench_again_floats(mut b: std.perf.Bencher) -> u64 { again(mut b, floats()) }
+
+pub fn bench_again_dates(mut b: std.perf.Bencher) -> u64 { again(mut b, dates()) }
+
+pub fn bench_again_long_strings(mut b: std.perf.Bencher) -> u64 { again(mut b, long_strings()) }
+
+pub fn bench_again_escapes(mut b: std.perf.Bencher) -> u64 { again(mut b, escapes()) }
+
+pub fn bench_again_many_keys(mut b: std.perf.Bencher) -> u64 { again(mut b, many_keys()) }
+
+pub fn bench_again_dotted_keys(mut b: std.perf.Bencher) -> u64 { again(mut b, dotted_keys()) }
+
+pub fn bench_again_comments(mut b: std.perf.Bencher) -> u64 { again(mut b, comments()) }
+
+pub fn bench_fresh_project(mut b: std.perf.Bencher) -> u64 { fresh(mut b, PROJECT) }
+
+pub fn bench_fresh_lock_file(mut b: std.perf.Bencher) -> u64 { fresh(mut b, lock_file()) }
+
+pub fn bench_fresh_nested_tables(mut b: std.perf.Bencher) -> u64 { fresh(mut b, nested_tables()) }
+
+pub fn bench_view_project(mut b: std.perf.Bencher) -> u64 { view_again(mut b, PROJECT) }
+
+pub fn bench_view_lock_file(mut b: std.perf.Bencher) -> u64 { view_again(mut b, lock_file()) }
+
+pub fn bench_view_nested_tables(mut b: std.perf.Bencher) -> u64 { view_again(mut b, nested_tables()) }
+
+/// Eight lookups of short keys in a table with eight keys.
+pub fn bench_get_small_table(mut b: std.perf.Bencher) -> u64 {
+    let keys = ["name", "version", "source", "checksum", "license", "authors", "edition", "publish"]
+    let text = ""
+    for key in keys { text.push("${key} = 1\n") }
+    look_up(mut b, text, keys)
+}
+
+/// 1,000 lookups all over a table with 100,000 keys.
+pub fn bench_get_large_table(mut b: std.perf.Bencher) -> u64 {
+    let keys: Vec<str> = []
+    for i in 0..1_000 { keys.push(large_key(i * 61_803 % 100_000)) }
+    look_up(mut b, many_keys(), keys)
+}
+
+priv fn look_up(mut b: std.perf.Bencher, text: [u8], keys: [str]) -> u64 {
+    let .Ok(doc) = try bloodytoml.parse(text) else { return 0 }
+    let root = doc.root()
+    let sum: u64 = 0
+    while b.step() { for i in 0..keys.len() { if root.get(keys[i]) is .Some(node) { sum += node.id() } } }
+    sum
+}
+
+/// Visits every node from its parent and adds up what it holds.
+priv fn walk(mut b: std.perf.Bencher, text: [u8]) -> u64 {
+    let .Ok(doc) = try bloodytoml.parse(text) else { return 0 }
+    b.set_bytes_per_iter(text.len())
+    let sum: u64 = 0
+    while b.step() { sum += total(doc.root()) }
+    sum
+}
+
+/// Lengths of all strings and keys in `node`, plus the number of all other values.
+priv fn total(node: bloodytoml.Node) -> u64 {
+    let sum: u64 = if node.as_str_bytes() is .Some(text) { text.len() } else { 1 }
+    if node.key_bytes() is .Some(key) { sum += key.len() }
+    let next = node.at()
+    while next is .Some(child) {
+        sum += total(child)
+        next = child.next_sibling()
+    }
+    sum
+}
+
+pub fn bench_walk_lock_file(mut b: std.perf.Bencher) -> u64 { walk(mut b, lock_file()) }
+
+pub fn bench_walk_nested_tables(mut b: std.perf.Bencher) -> u64 { walk(mut b, nested_tables()) }
+
+pub fn bench_walk_many_keys(mut b: std.perf.Bencher) -> u64 { walk(mut b, many_keys()) }

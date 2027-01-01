@@ -1,0 +1,182 @@
+/// Texts that nobody would write: damaged ones, tokens in any order, and tables that get in each
+/// other's way. What they mean is not known here, so only rules that need no answer use them.
+namespace bloodytoml_rules
+
+/// Every token of the grammar, whole and cut, and characters that are not allowed in some places.
+priv const TOKENS: [str; 83] = [
+    "\"", "'", "\"\"\"", "'''", "\\", "\n", "\r\n", "\r", "#", "[", "]", "[[", "]]", "{", "}", "=",
+    ",", ".", ":", "-", "+", "_", " ", "\t", "a", "b", "a.b", "[a]", "[[a]]", "[a.b]", "a = 1",
+    "a.b = 1", "{a = 1}", "[1, 2]", "\"\"", "''", "0", "1", "00", "-0", "1_0", "0x", "0xF", "0o7",
+    "0b1", "1.5", ".5", "5.", "e1", "1e1", "E-1", "inf", "nan", "-inf", "true", "false",
+    "9223372036854775808", "1979-05-27", "T07:32:00", "07:32", ":60", ".999", "Z", "+01:00", "-24:00",
+    "\\n", "\\e", "\\x4", "\\u00e9", "\\uD800", "\\U0011FFFF", "\\\n", "\\ \t\n ", "\u{0}", "\u{7F}",
+    "\u{E9}", "\u{1F600}", "\u{FEFF}", "\u{85}", "\u{2028}", "= \"", "= [", "= {",
+]
+
+/// A token, or bytes that are no UTF-8: a lone or missing byte, a character written too long, half of
+/// a pair, and one past the last character.
+priv fn draw_token(mut t: std.Tape) -> Vec<u8> {
+    match t.pick(60) {
+        0 => [0x80]
+        1 => [0xFF]
+        2 => [0xC3]
+        3 => [0xC0, 0x80]
+        4 => [0xED, 0xA0, 0x80]
+        5 => [0xF4, 0x90, 0x80, 0x80]
+        _ => {
+            let out: Vec<u8> = []
+            out.push_bytes(TOKENS[t.pick(TOKENS.len())])
+            out
+        }
+    }
+}
+
+/// Changes a text in one place, or in up to four: a byte, a part cut, doubled or moved, a token put
+/// in, or the end missing.
+priv fn damaged(mut t: std.Tape, text: [u8]) -> Vec<u8> {
+    let out = text.to_vec()
+    for _ in 0..if t.bool() { 1 } else { 2 + t.pick(3) } {
+        let at = t.pick(out.len() + 1)
+        let to = std.num.min(at + t.pick(if t.bool() { 4 } else { 40 }), out.len())
+        match t.pick(9) {
+            0 | 1 => if at < out.len() { out[at] = other_byte(mut t, out[at]) }
+            2 => out = joined(out[0..at], out[to..], [])
+            3 => out = joined(out[0..to], out[at..to], out[to..])
+            4 => {
+                let part = out[at..to].to_vec()
+                out = joined(out[0..at], out[to..], [])
+                let there = t.pick(out.len() + 1)
+                out = joined(out[0..there], part, out[there..])
+            }
+            5 => out = joined(out[0..at], [], [])
+            _ => out = joined(out[0..at], draw_token(mut t), out[at..])
+        }
+    }
+    out
+}
+
+/// Any byte, one with a single bit turned, or one of the same kind: a digit for a digit and a letter
+/// for a letter. The last keeps many texts right, but with another value.
+priv fn other_byte(mut t: std.Tape, c: u8) -> u8 {
+    let alike: [str; 3] = ["0123456789", "abcdefinrtuxzABCDEFINRTUXZ_", " \t\n"]
+    match t.pick(4) {
+        0 => t.pick(256).to_u8()
+        1 => c ^ (1 << t.pick(8).to_u8())
+        _ => {
+            let kind: u64 = if c >= '0' && c <= '9' { 0 } else if c <= ' ' { 2 } else { 1 }
+            alike[kind].byte(t.pick(alike[kind].len()))
+        }
+    }
+}
+
+priv fn joined(a: [u8], b: [u8], c: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(a.len() + b.len() + c.len())
+    out.push_bytes(a)
+    out.push_bytes(b)
+    out.push_bytes(c)
+    out
+}
+
+/// Tokens in any order, most of them after `a = `, so that not every text ends at the first one.
+priv fn token_soup(mut t: std.Tape) -> Vec<u8> {
+    let out: Vec<u8> = []
+    if t.pick(4) > 0 { out.push_bytes("a = ") }
+    for _ in 0..t.pick(12) { out.push_bytes(draw_token(mut t)) }
+    out
+}
+
+priv fn byte_soup(mut t: std.Tape) -> Vec<u8> { t.bytes(24) }
+
+/// Names that lead through each other.
+priv const PATHS: [str; 9] = ["a", "b", "a.b", "b.a", "a.a", "a.b.c", "a.b.a", "\"a\"", "'a'.b"]
+
+/// Lines that open tables and give keys: `P` stands for a name.
+priv const LINES: [str; 12] = [
+    "[P]", "[P]", "[[P]]", "[[P]]", "P = 1", "P = 1", "P = {}", "P = []", "P = {b = 1}",
+    "P = {b.c = 1, b.d = 2}", "P = [{}]", "P = {b = {}, b.c = 1}",
+]
+
+/// A few short lines about the same few names. Most of the ways in which tables get in each other's
+/// way need no more than three.
+priv fn table_soup(mut t: std.Tape) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for _ in 0..2 + t.pick(5) {
+        out.push_bytes(LINES[t.pick(LINES.len())].replace("P", PATHS[t.pick(PATHS.len())]))
+        out.push_bytes("\n")
+    }
+    out
+}
+
+/// Any of these texts, or a damaged one that was right before, for `spec` or for TOML 1.1.
+priv fn draw_bytes(mut t: std.Tape, spec: bloodytoml.Spec) -> Vec<u8> {
+    match t.pick(16) {
+        0 => byte_soup(mut t)
+        1 | 2 => token_soup(mut t)
+        3 | 4 => table_soup(mut t)
+        5 => damaged(mut t, table_soup(mut t))
+        _ => {
+            let size = t.pick(12)
+            let before = make(mut t, if t.pick(4) == 0 { .V1_1 } else { spec }, size)
+            damaged(mut t, before.text)
+        }
+    }
+}
+
+/// Sixty lines that open or fill a few tables, in every way there is.
+priv fn table_lines() -> Vec<str> {
+    let names: [str; 6] = ["a", "b", "a.b", "a.a", "a.b.c", "'a'"]
+    let forms: [str; 10] = [
+        "[P]\n", "[[P]]\n", "P = 1\n", "P = {}\n", "P = []\n", "P = {b = 1}\n", "P = [{}]\n", "P.x = 1\n",
+        "[P.x]\n", "P = {b = {}, b.c = 1}\n",
+    ]
+    let out: Vec<str> = []
+    for form in forms { for name in names { out.push(form.replace("P", name)) } }
+    out
+}
+
+/// Takes parts out of a text as long as `rule` still answers something. Answers what is left.
+priv fn smallest(text: [u8], rule: ([u8]) -> Option<str>) -> Vec<u8> {
+    let out = text.to_vec()
+    let width = std.num.max(out.len() / 2, 1)
+    loop {
+        let shorter = false
+        let at: u64 = 0
+        while at < out.len() {
+            let less = joined(out[0..at], out[std.num.min(at + width, out.len())..], [])
+            if rule(less).is_some() {
+                out = less
+                shorter = true
+            } else {
+                at += width
+            }
+        }
+        if !shorter && width == 1 { return out }
+        if !shorter { width = width / 2 }
+    }
+}
+
+/// A text as it can be put into a test: `b"a = 1\n"`.
+priv fn as_literal(text: [u8]) -> str {
+    let names = "0123456789ABCDEF"
+    let out = "b\""
+    for i in 0..text.len() {
+        let c = text[i]
+        if c == '\n' {
+            out.push("\\n")
+        } else if c == '\r' {
+            out.push("\\r")
+        } else if c == '\t' {
+            out.push("\\t")
+        } else if c == '"' || c == '\\' {
+            out.push("\\")
+            out.push_byte(c)
+        } else if c >= ' ' && c < 127 && c != '$' {
+            out.push_byte(c)
+        } else {
+            let high = (c >> 4).to_u64()
+            let low = (c & 15).to_u64()
+            out.push("\\x${names[high..high + 1]}${names[low..low + 1]}")
+        }
+    }
+    "${out}\""
+}

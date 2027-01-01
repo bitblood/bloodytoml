@@ -1,0 +1,185 @@
+/// Whether all answers about one text fit together, and an error to the text it is about.
+namespace bloodytoml_rules
+
+/// Checks everything the reader said about an accepted text. Answers what does not fit, or nothing.
+priv fn fits(all: Vec<Seen>, text: [u8]) -> Option<str> {
+    if all.is_empty() { return .Some("there is no root") }
+    let places = places_in(text)
+    for i in 0..all.len() {
+        let wrong = wrong_family(all, i) ?? wrong_name(all[i], text) ?? wrong_place(all[i], text, places)
+            ?? wrong_value(all[i]) ?? wrong_alone(all, i, text) ?? ""
+        if !wrong.is_empty() { return .Some("node ${i} `${all[i].path}`: ${wrong}") }
+    }
+    .None
+}
+
+/// Line and column of every byte, and of the end.
+priv fn places_in(text: [u8]) -> Vec<bloodytoml.Place> {
+    let out: Vec<bloodytoml.Place> = Vec.with_capacity(text.len() + 1)
+    let place = bloodytoml.Place { line: 1, column: 1 }
+    out.push(place)
+    for i in 0..text.len() {
+        if text[i] == '\n' {
+            place = bloodytoml.Place { line: place.line + 1, column: 1 }
+        } else if text[i] < 0x80 || text[i] >= 0xC0 {
+            place.column += 1
+        }
+        out.push(place)
+    }
+    out
+}
+
+/// Parents, children and neighbours, which all have numbers in the order of the text.
+priv fn wrong_family(all: Vec<Seen>, i: u64) -> Option<str> {
+    let s: view Seen = all[i]
+    let children = s.item.children.len()
+    if s.id != i { return .Some("has the number ${s.id}") }
+    if s.len != children { return .Some("says it has ${s.len} children, but gives ${children}") }
+    if s.past_end { return .Some("gives a child after the last") }
+    if s.first != s.item.children.get_cloned(0) { return .Some("has the first child ${s.first}") }
+    for at in 0..children {
+        let child = s.item.children[at]
+        if child <= i || child >= all.len() { return .Some("has the child ${child}") }
+        if at > 0 && child <= s.item.children[at - 1] { return .Some("has children out of order") }
+        let c: view Seen = all[child]
+        if c.up != .Some(i) || c.item.parent != i { return .Some("is not the parent of its child ${child}") }
+        if c.index != .Some(at) { return .Some("child ${child} says it is at ${c.index}") }
+        if c.next != s.item.children.get_cloned(at + 1) { return .Some("child ${child} has ${c.next} next") }
+    }
+    if i == 0 {
+        if s.up.is_some() || s.index.is_some() || s.next.is_some() { return .Some("has something around it") }
+        return if s.item.kind == .Table { .None } else { .Some("the document is no table") }
+    }
+    if s.up is .Some(up) && up < i && all[up].item.children.any({ c => c == i }) { return .None }
+    .Some("is not among the children of its parent ${s.up}")
+}
+
+/// The key, and that `get` and `find` lead back here.
+priv fn wrong_name(s: Seen, text: [u8]) -> Option<str> {
+    if s.id == 0 {
+        let named = s.item.key.is_some() || s.item.key_span.is_some() || s.key_bytes.is_some() || s.key_is
+        return if named || !s.path.is_empty() { .Some("the document has a name") } else { .None }
+    }
+    if s.found != .Some(s.id) { return .Some("`find` leads to ${s.found}") }
+    let .Some(key) = s.item.key else {
+        let named = s.item.key_span.is_some() || s.key_bytes.is_some() || s.key_is || s.got.is_some()
+        return if named { .Some("an element of an array has a key") } else { .None }
+    }
+    if s.got != .Some(s.id) { return .Some("`get` leads to ${s.got}") }
+    if !s.key_is { return .Some("`key_is` does not know its key") }
+    let .Some(bytes) = s.key_bytes else { return .Some("has no `key_bytes`") }
+    if !std.bytes.eq(bytes, key) { return .Some("`key_bytes` differs from `key`") }
+    let .Some(span) = s.item.key_span else { return .Some("has no `key_span`") }
+    if span.start >= span.end || span.end > text.len() { return .Some("its key is at ${span}") }
+    // The key as it is written, given to the reader once more.
+    let line = text[span.start..span.end].to_vec()
+    line.push_bytes(" = 1")
+    let .Ok(doc) = try bloodytoml.parse(line) else { return .Some("there is no key at ${span}") }
+    let again = doc.root().at()
+    if again is .Some(n) && n.key() == .Some(key.clone()) { .None } else { .Some("another key is at ${span}") }
+}
+
+/// Where the value stands.
+priv fn wrong_place(s: Seen, text: [u8], places: Vec<bloodytoml.Place>) -> Option<str> {
+    let span = s.item.span
+    if span.start > span.end || span.end > text.len() { return .Some("it is at ${span}, the text has ${text.len()}") }
+    if !std.bytes.eq(s.raw, text[span.start..span.end]) { return .Some("`raw` is not the text at ${span}") }
+    if s.place != places[span.start] { return .Some("it is at ${s.place}, not ${places[span.start]}") }
+    let raw = std.text.from_utf8_lossy(s.raw)
+    let fits = match s.item.style {
+        .Header => s.id == 0 || (raw.starts_with("[") && raw.ends_with("]"))
+        .Implicit | .Dotted => s.item.key_span == .Some(span)
+        .Inline => if s.item.kind == .Array { raw.starts_with("[") && raw.ends_with("]") } else { raw.starts_with("{") && raw.ends_with("}") }
+        .Basic => raw.starts_with("\"") && raw.ends_with("\"")
+        .Literal => raw.starts_with("'") && raw.ends_with("'")
+        .MultilineBasic => raw.starts_with("\"\"\"") && raw.ends_with("\"\"\"") && raw.len() >= 6
+        .MultilineLiteral => raw.starts_with("'''") && raw.ends_with("'''") && raw.len() >= 6
+        .Hex => raw.starts_with("0x")
+        .Octal => raw.starts_with("0o")
+        .Binary => raw.starts_with("0b")
+        .Plain => !raw.is_empty()
+    }
+    if fits { .None } else { .Some("`${raw}` is not ${s.item.style}") }
+}
+
+/// The value: one function gives it, and no other.
+priv fn wrong_value(s: Seen) -> Option<str> {
+    let kinds: [bloodytoml.Kind; 7] = [.Str, .Int, .Float, .Bool, .DateTime, .Array, .Table]
+    for i in 0..7 { if s.is[i] != (s.item.kind == kinds[i]) { return .Some("`is_` says ${s.is}, but it is ${s.item.kind}") } }
+    // What each function has to say for this value.
+    let text: Option<str> = .None
+    let whole: Option<i64> = .None
+    let size: Option<u64> = .None
+    let number: Option<u64> = .None
+    let yes: Option<bool> = .None
+    let moment: Option<str> = .None
+    match s.item.held {
+        .Text(value) => text = .Some(value.clone())
+        .Whole(value) => {
+            whole = .Some(value)
+            if value >= 0 { size = .Some(value.to_u64()) }
+            // Not above 2^53, where floats leave out integers.
+            if value.unsigned_abs() <= 1 << 53 { number = .Some(std.f64.to_bits(value.to_f64())) }
+        }
+        .Real(value) => number = .Some(value)
+        .Truth(value) => yes = .Some(value)
+        .Time(value) => moment = .Some(shown(value))
+        .Nothing => if s.item.kind != .Array && s.item.kind != .Table { return .Some("no function gives its value") }
+    }
+    let bytes_fit = match text {
+        .Some(value) => s.as_str_bytes is .Some(bytes) && std.bytes.eq(bytes, value)
+        .None => s.as_str_bytes.is_none()
+    }
+    // The reader may keep the bits of any NaN.
+    let float = s.as_f64
+    if s.as_f64 is .Some(bits) && std.f64.from_bits(bits).is_nan() { float = .Some(NAN_BITS) }
+    if s.as_str != text { return .Some("`as_str` gives ${s.as_str}") }
+    if !bytes_fit { return .Some("`as_str_bytes` differs from `as_str`") }
+    if s.as_i64 != whole { return .Some("`as_i64` gives ${s.as_i64}") }
+    if s.as_u64 != size { return .Some("`as_u64` gives ${s.as_u64}") }
+    if float != number { return .Some("`as_f64` gives ${s.as_f64}") }
+    if s.as_bool != yes { return .Some("`as_bool` gives ${s.as_bool}") }
+    if s.shown != moment { return .Some("`as_datetime` shows ${s.shown}, not ${moment}") }
+    .None
+}
+
+/// A value that is written in one piece means the same when it stands alone.
+priv fn wrong_alone(all: Vec<Seen>, i: u64, text: [u8]) -> Option<str> {
+    let s: view Seen = all[i]
+    if i == 0 || s.item.style == .Header || s.item.style == .Implicit || s.item.style == .Dotted { return .None }
+    // What stands in brackets or braces was read with them.
+    if all[s.item.parent].item.style == .Inline { return .None }
+    let line: Vec<u8> = []
+    line.push_bytes("x = ")
+    line.push_bytes(text[s.item.span.start..s.item.span.end])
+    let .Ok(doc) = try bloodytoml.parse(line) else { return .Some("cannot be read alone") }
+    let alone = tree_of(doc.root())
+    for j in 1..alone.len() {
+        if i + j - 1 >= all.len() { return .Some("holds more when it is read alone") }
+        let here: view Item = all[i + j - 1].item
+        let there: view Item = alone[j]
+        let same = here.kind == there.kind && here.style == there.style && here.held == there.held
+            && here.children.len() == there.children.len() && (j == 1 || here.key == there.key)
+            && here.span.start - s.item.span.start == there.span.start - 4
+            && here.span.end - s.item.span.start == there.span.end - 4
+        if !same { return .Some("differs when it is read alone: ${there}, but here ${here}") }
+    }
+    .None
+}
+
+/// Whether an error is one that a text can cause, and its line and column belong to its offset.
+priv fn error_fits(e: bloodytoml.Error, text: [u8]) -> Option<str> {
+    if e.offset > text.len() { return .Some("offset ${e.offset}, but the text has ${text.len()} bytes") }
+    let place = place_of(text, e.offset)
+    if e.line != place.line || e.column != place.column {
+        return .Some("line ${e.line}, column ${e.column}, but offset ${e.offset} is at ${place}")
+    }
+    if "${e}".is_empty() || e.kind.explain().is_empty() { return .Some("the error says nothing") }
+    match e.kind {
+        .BadName | .Missing { .. } | .WrongType { .. } => .Some("no text can cause ${e.kind}")
+        .DuplicateKey { line } | .TableTwice { line } | .NotATable { line } => {
+            if line == 0 || line > e.line { .Some("it points to line ${line}, after the error") } else { .None }
+        }
+        _ => .None
+    }
+}

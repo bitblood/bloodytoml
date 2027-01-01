@@ -1,0 +1,106 @@
+namespace bloodytoml_rules
+
+// A rule that lets a mistake pass proves nothing about bloodytoml. So every rule has to notice mistakes
+// that `readers.blood` plants into what bloodytoml answers.
+
+/// Texts to try before a rule counts as blind.
+const PATIENCE: u64 = 1_500
+
+/// The readers whose mistake the rule lets pass, one line each.
+fn missed(readers: Vec<Reader>, rule: (Reader, mut std.Tape) -> Option<str>) -> str {
+    let out = ""
+    for r in readers {
+        let noticed = false
+        for i in 0..PATIENCE {
+            let t = std.tape.fresh(i)
+            if rule(r, mut t).is_some() {
+                noticed = true
+                break
+            }
+        }
+        if !noticed { out.push("${r}\n") }
+    }
+    out
+}
+
+test "R0 notices a reader that gets a value, a key or a place wrong" {
+    let blind = missed([
+        .HexOffByOne, .MinusZeroLost, .EscapeCutsString, .OffsetTurned, .NanosLost, .LastValueLost, .KeysSwapped,
+        .SpanTooLong, .StyleForgotten,
+    ]) { r, t => reads_as_made(r, .Bytes, draw_made(mut t)) }
+    assert blind == ""
+}
+
+test "R0 notices a reader that accepts a wrong text or names another reason" {
+    let blind = missed([.DuplicateAccepted, .WrongReason, .ErrorTooLate, .ErrorPastEnd, .ColumnInBytes]) { r, t =>
+        let spec = draw_spec(mut t)
+        refuses_wrong(r, .Bytes, draw_wrong(mut t, spec, 6))
+    }
+    assert blind == ""
+    let old = missed([.NewerAccepted]) { r, t => refuses_wrong(r, .Bytes, draw_wrong(mut t, .V1_0, 6)) }
+    assert old == ""
+}
+
+test "R1 notices a function that answers wrong and an error that points nowhere" {
+    let blind = missed([
+        .GetTakesNext, .PathWithoutQuotes, .NegativeAsUnsigned, .LineFromZero, .SpanTooLong, .HexOffByOne,
+        .EscapeCutsString, .ErrorTooLate, .ErrorPastEnd, .ColumnInBytes,
+    ]) { r, t => takes_any_bytes(r, draw_bytes(mut t, .V1_1), .V1_1) }
+    assert blind == ""
+}
+
+test "R2 notices a way of reading that differs from the others" {
+    let blind = missed([.OldValueKept, .OldLinesCounted, .ViewLosesStyle, .SeedChangesResult]) { r, t =>
+        let before = draw_bytes(mut t, .V1_1)
+        reads_the_same_way(r, before, draw_bytes(mut t, .V1_1), bloodytoml.Options {})
+    }
+    assert blind == ""
+}
+
+test "R3 notices a 1.1 reader that reads an old text in another way" {
+    let blind = missed([.NewerReadsOctalWrong, .NewerRefusesCrlf]) { r, t => newer_reads_older(r, make(mut t, .V1_0, 16).text) }
+    assert blind == ""
+    let old = missed([.NewerAccepted]) { r, t => older_refuses_newer(r, make(mut t, .V1_1, 16)) }
+    assert old == ""
+}
+
+test "R4 notices a limit that is forgotten or one too high" {
+    let blind = missed([.LimitsForgotten, .LimitsOffByOne]) { r, t => keeps_limits(r, .Bytes, draw_made(mut t)) }
+    assert blind == ""
+    assert stops_early(.LimitsForgotten, .View, false).is_some()
+}
+
+@tag("vm")
+test "R4 notices work that grows with the square of the text" (seed: u64, mut t: std.Tape) {
+    let n = 60 + t.pick(20) + seed % 2
+    let once = steps_to_read(.ComparesAllKeys, slow_text(.ManyKeys, n), WIDE_OPEN)
+    let twice = steps_to_read(.ComparesAllKeys, slow_text(.ManyKeys, 2 * n), WIDE_OPEN)
+    assert grows_with_text(.ManyKeys, once, twice, 215).is_some()
+}
+
+test "R9 notices a reader that allocates again" {
+    // bloodytoml itself allocates again for almost every text, see `bugs_tests.blood`, but not for this one.
+    let empty = "# nothing but a comment"
+    for way in WAYS {
+        assert reads_again_for_free(.Sound, way, empty, bloodytoml.Options {}).is_none()
+        assert reads_again_for_free(.Allocates, way, empty, bloodytoml.Options {}).is_some()
+    }
+}
+
+test "the comparison notices a reader that differs from the other one" {
+    let blind = missed([
+        .HexOffByOne, .MinusZeroLost, .EscapeCutsString, .OffsetTurned, .NanosLost, .LastValueLost, .KeysSwapped,
+    ]) { r, t => both_agree(r, draw_made(mut t).text, .V1_1) }
+    assert blind == ""
+    let accepted = missed([.DuplicateAccepted, .NewerAccepted]) { r, t => both_agree(r, draw_wrong(mut t, .V1_0, 6).text, .V1_0) }
+    assert accepted == ""
+}
+
+test "a planted mistake is the only one: the sound reader passes the same texts" {
+    let sound = missed([.Sound]) { r, t =>
+        let made = draw_made(mut t)
+        let why = reads_as_made(r, .Bytes, made) ?? takes_any_bytes(r, made.text, made.spec) ?? both_agree(r, made.text, made.spec) ?? ""
+        if why.is_empty() { .None } else { .Some(why) }
+    }
+    assert sound == "Reader.Sound\n"
+}

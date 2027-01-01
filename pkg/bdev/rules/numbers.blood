@@ -1,0 +1,243 @@
+/// Integers and floats: the many ways to write one, and the value each text must have.
+///
+/// No value here comes from reading a text. A float is drawn first, and its digits follow from exact
+/// arithmetic on decimal digits.
+namespace bloodytoml_rules
+
+priv fn draw_whole(mut t: std.Tape) -> Spelled {
+    let number = draw_i64(mut t)
+    let base = if number >= 0 { t.pick(6) } else { 0 }
+    if base == 1 || base == 2 { return spell_radix(mut t, number, 16, "0x", .Hex) }
+    if base == 3 { return spell_radix(mut t, number, 8, "0o", .Octal) }
+    if base == 4 { return spell_radix(mut t, number, 2, "0b", .Binary) }
+    let size = "${number.unsigned_abs()}"
+    let sign = if number < 0 { "-" } else { spelled_plus(mut t) }
+    // Zero may also be written with a minus.
+    if number == 0 && t.pick(4) == 0 { sign = "-" }
+    Spelled { held: .Whole(number), written: "${sign}${spaced(mut t, size)}" }
+}
+
+priv fn draw_i64(mut t: std.Tape) -> i64 {
+    let edges: [i64; 12] = [
+        0, 1, -1, 9, 10, std.i64.MAX, std.i64.MIN, std.i64.MAX - 1, std.i64.MIN + 1,
+        9_007_199_254_740_992, 9_007_199_254_740_993, -9_007_199_254_740_993,
+    ]
+    match t.pick(4) {
+        0 => edges[t.pick(12)]
+        1 => t.int_span(-1000, 1000)
+        // Every length of number is as likely as any other.
+        _ => t.pick_any().cast_signed() >> t.pick(64).to_i64()
+    }
+}
+
+priv fn spelled_plus(mut t: std.Tape) -> str { if t.pick(4) == 0 { "+" } else { "" } }
+
+/// Puts single underscores between some of the digits.
+priv fn spaced(mut t: std.Tape, digits: str) -> str {
+    if t.pick(3) > 0 { return digits.clone() }
+    let often = 1 + t.pick(4)
+    let out = ""
+    for i in 0..digits.len() {
+        if i > 0 && t.pick(often) == 0 { out.push("_") }
+        out.push(digits[i..i + 1])
+    }
+    out
+}
+
+/// Writes a number that is not negative with a prefix. Zeros in front are allowed there.
+priv fn spell_radix(mut t: std.Tape, number: i64, base: u64, prefix: str, style: bloodytoml.Style) -> Spelled {
+    let names: [str; 2] = ["0123456789abcdef", "0123456789ABCDEF"]
+    let digits = ""
+    let rest = number.to_u64()
+    while rest > 0 || digits.is_empty() {
+        let digit = rest % base
+        digits = "${names[t.pick(2)][digit..digit + 1]}${digits}"
+        rest = rest / base
+    }
+    let zeros = if t.pick(4) == 0 { t.pick(80) } else { 0 }
+    let all = "${"0".repeat(zeros)}${digits}"
+    Spelled { held: .Whole(number), style: style, written: "${prefix}${spaced(mut t, all)}" }
+}
+
+priv fn draw_real(mut t: std.Tape) -> Spelled {
+    match t.pick(8) {
+        0 => {
+            let names: [str; 6] = ["inf", "+inf", "-inf", "nan", "+nan", "-nan"]
+            let which = t.pick(6)
+            let number = if which == 2 { -std.f64.INFINITY } else if which < 2 { std.f64.INFINITY } else { std.f64.NAN }
+            Spelled { held: real(number), written: names[which].clone() }
+        }
+        1 => spell_real(mut t, 0, Decimal { digits: "0", power: 0 })
+        2 | 3 => {
+            // Few digits and a small power: both numbers below are exact, so one division or
+            // multiplication gives the closest float.
+            let size = t.pick(1 << t.pick(50))
+            let power = t.int_span(-22, 22)
+            let ten = power_of_ten(power.unsigned_abs())
+            let number = if power < 0 { size.to_f64() / ten } else { size.to_f64() * ten }
+            spell_real(mut t, std.f64.to_bits(number), Decimal { digits: "${size}", power: power })
+        }
+        4 | 5 => {
+            let bits = draw_bits(mut t)
+            spell_real(mut t, bits, exactly(bits))
+        }
+        6 => spell_between(mut t)
+        _ => {
+            let famous = FAMOUS[t.pick(FAMOUS.len())]
+            Spelled { held: .Real(famous.1), written: famous.0.clone() }
+        }
+    }
+}
+
+/// `digits` times ten to the power of `power`.
+priv struct Decimal {
+    priv digits: str
+    priv power: i64
+}
+
+/// Exact, because ten to the power of 22 still fits a float.
+priv fn power_of_ten(power: u64) -> f64 {
+    let out: f64 = 1.0
+    for _ in 0..power { out = out * 10.0 }
+    out
+}
+
+/// Bits of a finite float that is not negative. Mostly of a size that people use.
+priv fn draw_bits(mut t: std.Tape) -> u64 {
+    let fraction = t.pick(1 << 52)
+    let exponent = if t.pick(8) == 0 { t.pick(2047) } else { 1023 - 70 + t.pick(140) }
+    (exponent << 52) | fraction
+}
+
+/// Every decimal digit of a finite float that is not negative.
+priv fn exactly(bits: u64) -> Decimal {
+    let (size, power) = parts_of(bits)
+    times_power_of_two(size, power)
+}
+
+/// A float as a whole number times two to some power.
+priv fn parts_of(bits: u64) -> (u64, i64) {
+    let exponent = (bits >> 52).to_i64()
+    let fraction = bits & ((1 << 52) - 1)
+    if exponent == 0 { (fraction, -1074) } else { (fraction | (1 << 52), exponent - 1075) }
+}
+
+priv fn times_power_of_two(size: u64, power: i64) -> Decimal {
+    let digits: Vec<u8> = []
+    let rest = size
+    while rest > 0 || digits.is_empty() {
+        digits.push((rest % 10).to_u8())
+        rest = rest / 10
+    }
+    // Half of a number is five times that number, one decimal place further right.
+    let factor: u8 = if power < 0 { 5 } else { 2 }
+    for _ in 0..power.unsigned_abs() { multiply(mut digits, factor) }
+    digits.reverse()
+    let text = ""
+    for i in 0..digits.len() { text.push("${digits[i]}") }
+    Decimal { digits: text, power: if power < 0 { power } else { 0 } }
+}
+
+/// Multiplies a number whose lowest digit comes first.
+priv fn multiply(mut digits: Vec<u8>, factor: u8) {
+    let carry: u8 = 0
+    for i in 0..digits.len() {
+        let product = digits[i] * factor + carry
+        digits[i] = product % 10
+        carry = product / 10
+    }
+    if carry > 0 { digits.push(carry) }
+}
+
+/// A text exactly in the middle between two floats, or the smallest bit beside it. The middle goes
+/// to the float whose last bit is 0.
+priv fn spell_between(mut t: std.Tape) -> Spelled {
+    let low = draw_bits(mut t)
+    let (size, power) = parts_of(low)
+    let middle = times_power_of_two(size * 2 + 1, power - 1)
+    match t.pick(3) {
+        0 => spell_real(mut t, low + (low & 1), middle)
+        1 => spell_real(mut t, low + 1, Decimal { digits: "${middle.digits}0001", power: middle.power - 4 })
+        _ => spell_real(mut t, low, Decimal { digits: "${one_less(middle.digits)}9999", power: middle.power - 4 })
+    }
+}
+
+/// The number before this one, with as many digits. There is one, because a middle is never 0.
+priv fn one_less(digits: str) -> str {
+    let end = without_end_zeros(digits).len()
+    let last = digits.byte(end - 1) - '0' - 1
+    "${digits[0..end - 1]}${last}${"9".repeat(digits.len() - end)}"
+}
+
+/// Writes `decimal`, whose closest float has these bits, in one of its many ways.
+priv fn spell_real(mut t: std.Tape, bits: u64, decimal: Decimal) -> Spelled {
+    let count = decimal.digits.len()
+    let split = if t.pick(3) == 0 { count } else { t.pick(count + 1) }
+    let whole = decimal.digits[0..split].clone()
+    let fraction = decimal.digits[split..].clone()
+    let power = decimal.power + (count - split).to_i64()
+    if whole.is_empty() {
+        let zeros = t.pick(5)
+        whole = "0"
+        fraction = "${"0".repeat(zeros)}${fraction}"
+        power += zeros.to_i64()
+    } else if fraction.is_empty() && power > 0 && whole != "0" && t.bool() {
+        let zeros = std.num.min(power.to_u64(), t.pick(30))
+        whole = "${whole}${"0".repeat(zeros)}"
+        power -= zeros.to_i64()
+    }
+    if t.pick(4) == 0 { fraction = "${fraction}${"0".repeat(1 + t.pick(4))}" }
+    // Zero may stand with any power.
+    if bits == 0 && t.bool() { power = t.int_span(-400, 400) }
+    let negative = t.pick(3) == 0
+    let out = if negative { "-" } else { spelled_plus(mut t) }
+    out.push(spaced(mut t, whole))
+    let scaled = power != 0 || t.pick(6) == 0
+    if fraction.is_empty() && !scaled { fraction = "0" }
+    if !fraction.is_empty() { out.push(".${spaced(mut t, fraction)}") }
+    if scaled { out.push(spelled_power(mut t, power)) }
+    Spelled { held: .Real(if negative { bits | (1 << 63) } else { bits }), written: out }
+}
+
+priv fn spelled_power(mut t: std.Tape, power: i64) -> str {
+    let out = if t.bool() { "e" } else { "E" }
+    if power < 0 || (power == 0 && t.bool()) { out.push("-") } else { out.push(spelled_plus(mut t)) }
+    let zeros = if t.pick(4) == 0 { t.pick(4) } else { 0 }
+    out.push(spaced(mut t, "${"0".repeat(zeros)}${power.unsigned_abs()}"))
+    out
+}
+
+/// Texts that readers got wrong before, with the bits of the closest float. The bits come from Python.
+priv const FAMOUS: [(str, u64); 31] = [
+    ("2.2250738585072011e-308", 0x000F_FFFF_FFFF_FFFF),
+    ("2.2250738585072012e-308", 0x0010_0000_0000_0000),
+    ("2.2250738585072014e-308", 0x0010_0000_0000_0000),
+    ("1.7976931348623157e308", 0x7FEF_FFFF_FFFF_FFFF),
+    ("1.7976931348623158079e308", 0x7FEF_FFFF_FFFF_FFFF),
+    ("4.9406564584124654e-324", 0x0000_0000_0000_0001),
+    ("5e-324", 0x0000_0000_0000_0001),
+    ("2.4703282292062327e-324", 0x0000_0000_0000_0000),
+    ("2.4703282292062328e-324", 0x0000_0000_0000_0001),
+    ("1e-400", 0x0000_0000_0000_0000),
+    ("1e23", 0x44B5_2D02_C7E1_4AF6),
+    ("8.5e22", 0x44B1_FFDB_F6B2_B2EB),
+    ("9007199254740993.0", 0x4340_0000_0000_0000),
+    ("9007199254740992.99999999999999999999", 0x4340_0000_0000_0000),
+    ("9007199254740993.00000000000000000001", 0x4340_0000_0000_0001),
+    ("0.1", 0x3FB9_9999_9999_999A),
+    ("0.30000000000000004", 0x3FD3_3333_3333_3334),
+    ("123456789012345678901234567890e-10", 0x43E5_6A95_319D_63E1),
+    ("6.02214076e23", 0x44DF_E185_CA57_C517),
+    ("1.0e+0_0_0", 0x3FF0_0000_0000_0000),
+    ("0.000_000_1", 0x3E7A_D7F2_9ABC_AF48),
+    ("5e+22", 0x44A5_2D02_C7E1_4AF6),
+    ("3.141592653589793238462643383279502884197", 0x4009_21FB_5444_2D18),
+    ("100000000000000000000000000000000000000000000000000000000000000000000000000.0", 0x4F4C_4C8B_1349_B9B5),
+    ("7.2057594037927933e16", 0x4370_0000_0000_0000),
+    ("9.5367431640625e-07", 0x3EB0_0000_0000_0000),
+    ("4.35e2", 0x407B_3000_0000_0000),
+    ("1e1_6", 0x4341_C379_37E0_8000),
+    ("9e15", 0x433F_F973_CAFA_8000),
+    ("0.0e-9999999999999999999", 0x0000_0000_0000_0000),
+    ("1e-99999999999999999999", 0x0000_0000_0000_0000),
+]

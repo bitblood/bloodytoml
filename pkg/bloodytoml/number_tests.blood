@@ -1,0 +1,113 @@
+namespace bloodytoml
+
+/// The value of `k` as a number, or why the text was refused.
+priv fn number_of(text: str) -> str {
+    match (try parse("k = ${text}")) {
+        .Err(e) => "${e.kind.explain()}"
+        .Ok(doc) => {
+            let .Some(n) = doc.root().get("k") else { return "no k" }
+            if n.as_i64() is .Some(value) {
+                "$value"
+            } else if n.as_f64() is .Some(value) {
+                "float ${std.f64.to_bits(value)}"
+            } else {
+                "${n.kind()}"
+            }
+        }
+    }
+}
+
+priv const BAD: str = "this is not a number in TOML"
+
+priv const LARGE: str = "the number does not fit 64 bits"
+
+test "whole numbers" {
+    for (text, want) in [
+        ("0", "0"), ("-0", "0"), ("+0", "0"), ("+1", "1"), ("-17", "-17"), ("7", "7"), ("1_2_3", "123"),
+        ("12345678", "12345678"), ("123456789", "123456789"), ("1234567812345678", "1234567812345678"),
+        ("12345678_12345678_1", "12345678123456781"), ("1000000000000000000", "1000000000000000000"),
+        ("99999999999999999", "99999999999999999"), ("999999999999999999", "999999999999999999"),
+        ("999999999999999999_9", LARGE), ("1234567890123456789", "1234567890123456789"), ("123456789012345678x", BAD),
+        ("9223372036854775807", "9223372036854775807"), ("+9_223_372_036_854_775_807", "9223372036854775807"),
+        ("-9223372036854775808", "-9223372036854775808"), ("-9223372036854775807", "-9223372036854775807"),
+        ("9223372036854775808", LARGE), ("-9223372036854775809", LARGE), ("9999999999999999999", LARGE),
+        ("18446744073709551616", LARGE), ("18446744073709551617", LARGE), ("100000000000000000000000000000000000000000", LARGE),
+        ("01", BAD), ("-01", BAD), ("00", BAD), ("0_0", BAD), ("_1", "expected a value"), ("1_", BAD), ("1__2", BAD),
+        ("+_1", BAD), ("-", BAD), ("+", BAD), ("--1", BAD), ("+-1", BAD), ("1a", BAD), ("1-2", BAD), ("1+2", BAD),
+        ("12345678a", BAD), ("1234567_", BAD), ("12345678_", BAD), ("1:", BAD), ("123456789012345678901234567890x", BAD),
+    ] {
+        assert number_of(text) == want
+    }
+}
+
+test "hexadecimal, octal and binary numbers" {
+    for (text, want) in [
+        ("0x0", "0"), ("0xDEADbeef", "3735928559"), ("0xdead_beef", "3735928559"), ("0x00000000000000000001", "1"),
+        ("0x7fffffffffffffff", "9223372036854775807"), ("0x8000000000000000", LARGE), ("0x10000000000000000", LARGE),
+        ("0o777", "511"), ("0o777777777777777777777", "9223372036854775807"), ("0o1000000000000000000000", LARGE),
+        ("0b11_01", "13"), ("0b111111111111111111111111111111111111111111111111111111111111111", "9223372036854775807"),
+        ("0b1000000000000000000000000000000000000000000000000000000000000000", LARGE),
+        ("0x", BAD), ("0o", BAD), ("0b", BAD), ("0x_1", BAD), ("0x1_", BAD), ("0x1__1", BAD), ("0xg", BAD), ("0o8", BAD),
+        ("0b2", BAD), ("+0x1", BAD), ("-0b1", BAD), ("0X1", BAD), ("0O1", BAD), ("0B1", BAD), ("0x1.5", BAD), ("0x-1", BAD),
+    ] {
+        assert number_of(text) == want
+    }
+}
+
+/// The bits come from another implementation of IEEE 754, Python's `struct`.
+test "floats are rounded to the nearest one" {
+    for (text, bits) in [
+        ("0.1", 0x3fb999999999999au64), ("1e23", 0x44b52d02c7e14af6), ("5e-324", 1), ("2.4703282292062327e-324", 0),
+        ("2.4703282292062328e-324", 1), ("2.2250738585072014e-308", 0x10000000000000), ("2.2250738585072011e-308", 0xfffffffffffff),
+        ("1.7976931348623157e308", 0x7fefffffffffffff), ("1.7976931348623159e308", 0x7ff0000000000000), ("1e400", 0x7ff0000000000000),
+        ("-1e400", 0xfff0000000000000), ("1e-400", 0), ("-0.0", 0x8000000000000000), ("+0.0", 0), ("0e0", 0), ("-0e5", 0x8000000000000000),
+        ("9007199254740993.0", 0x4340000000000000), ("9007199254740992.9999999999999999999", 0x4340000000000000),
+        ("123456789012345678901234567890.0", 0x45f8ee90ff6c373e), ("3.14159", 0x400921f9f01b866e), ("0.000001", 0x3eb0c6f7a0b5ed8d),
+        ("1e22", 0x4480f0cf064dd592), ("1e-22", 0x3b5e392010175ee6), ("123456789.123456789", 0x419d6f34547e6b75),
+        ("6.626e-34", 0x390b85f8c5445f02), ("8.5E-1", 0x3feb333333333333), ("1.0e+0", 0x3ff0000000000000), ("4.35", 0x4011666666666666),
+        ("1_2.3_4e0_1", 0x405ed9999999999a), ("+0.3", 0x3fd3333333333333), ("2.675", 0x4005666666666666), ("1e0000000000000000000000001", 0x4024000000000000),
+        // The dash stands where the first dash of a date does.
+        ("100e-1", 0x4024000000000000), ("1234e-2", 0x4028ae147ae147ae),
+        ("inf", 0x7ff0000000000000), ("+inf", 0x7ff0000000000000), ("-inf", 0xfff0000000000000),
+    ] {
+        assert number_of(text) == "float ${bits}"
+    }
+    for text in ["nan", "+nan", "-nan"] {
+        let doc = parse("k = ${text}")?
+        let .Some(n) = doc.root().get("k") else { fail std.NotFound {} }
+        assert (if n.as_f64() is .Some(value) { value.is_nan() } else { false })
+    }
+}
+
+test "what looks like a float and is none" {
+    for text in ["1.", "1.e1", "1e", "1e+", "1e1.5", "1.5.5", "01.5", "00.5", "1_.5", "1._5", "1.5_", "1.5__5", "1e_5", "1e5_", "1.5e+-5", "+.5", "Inf", "infinity", "+Inf", "nan1", "1.5f", "0.1x", "-.5", "1e5e5", "+nanx"] {
+        let said = number_of(text)
+        assert said == BAD || said == "expected a value"
+    }
+    assert number_of(".5") == "expected a value"
+}
+
+test "every whole number reads back, with and without underscores" (seed: u64) {
+    let t = std.tape.fresh(seed)
+    for _ in 0..500 {
+        let value = (t.pick_any() >> t.pick(64)).cast_signed()
+        let digits = "$value"
+        assert number_of(digits) == digits
+        let spaced = ""
+        for i in 0..digits.len() {
+            if i > 0 && digits.byte(i - 1) != '-' && t.bool() { spaced.push("_") }
+            spaced.push(digits[i..i + 1])
+        }
+        assert number_of(spaced) == digits
+    }
+}
+
+test "every float reads back to the same bits" (seed: u64) {
+    let t = std.tape.fresh(seed)
+    for _ in 0..500 {
+        let value = std.f64.from_bits(t.pick_any())
+        if value.is_nan() || value == std.f64.INFINITY || value == -std.f64.INFINITY { continue }
+        // The shortest text that names this float, written by the standard library.
+        assert number_of(std.json.encode(value)) == "float ${std.f64.to_bits(value)}"
+    }
+}

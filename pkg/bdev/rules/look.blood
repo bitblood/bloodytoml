@@ -1,0 +1,204 @@
+/// Everything the reader says about a text, as plain data.
+///
+/// The rules compare this data and never look into a document themselves. So a mistake can be
+/// planted into what the reader said, and the rule has to notice it, see `readers.blood`.
+namespace bloodytoml_rules
+
+/// The ways to read a text. They must all give the same.
+@derive(Copy, Eq, Show)
+priv enum Way { Parse, Bytes, Into, BytesInto, View }
+
+priv const WAYS: [Way; 5] = [.Parse, .Bytes, .Into, .BytesInto, .View]
+
+@derive(Eq, Show)
+priv enum Outcome {
+    Read { tree: Vec<Item> }
+    Refused { error: bloodytoml.Error }
+}
+
+/// Reads a text. `used` and `scratch` are reused across reads.
+priv fn read_as(way: Way, text: [u8], options: bloodytoml.Options, mut used: bloodytoml.Doc, mut scratch: bloodytoml.Scratch) -> Outcome {
+    match way {
+        .Bytes => match try bloodytoml.parse(text, options) {
+            .Ok(doc) => .Read(tree_of(doc.root()))
+            .Err(e) => .Refused(e.clone())
+        }
+        .Parse => {
+            // Only bytes that are UTF-8 can be a `str`.
+            let whole = std.text.from_utf8_slice(text) catch { std.Malformed { .. } => return read_as(.Bytes, text, options, mut used, mut scratch) }
+            match try bloodytoml.parse(whole, options) {
+                .Ok(doc) => .Read(tree_of(doc.root()))
+                .Err(e) => .Refused(e.clone())
+            }
+        }
+        .Into => {
+            let whole = std.text.from_utf8_slice(text) catch { std.Malformed { .. } => return read_as(.BytesInto, text, options, mut used, mut scratch) }
+            if (try used.parse_into(whole, options)) is .Err(e) { return .Refused(e.clone()) }
+            .Read(tree_of(used.root()))
+        }
+        .BytesInto => {
+            if (try used.parse_into(text, options)) is .Err(e) { return .Refused(e.clone()) }
+            .Read(tree_of(used.root()))
+        }
+        .View => match try scratch.parse_view(text, options) {
+            .Ok(root) => .Read(tree_of(root))
+            .Err(e) => .Refused(e.clone())
+        }
+    }
+}
+
+/// All nodes in the order of their numbers.
+priv fn tree_of(root: bloodytoml.Node) -> Vec<Item> {
+    let out: Vec<Item> = []
+    while root.node(out.len()) is .Some(n) { out.push(item_of(n)) }
+    out
+}
+
+priv fn item_of(n: bloodytoml.Node) -> Item {
+    let children: Vec<u64> = []
+    for i in 0..n.len() { if n.at(i) is .Some(child) { children.push(child.id()) } }
+    Item {
+        kind: n.kind(),
+        style: n.style(),
+        held: held_by(n),
+        key: n.key(),
+        parent: number_of(n.parent()) ?? 0,
+        children: children,
+        span: n.span(),
+        key_span: n.key_span(),
+    }
+}
+
+priv fn number_of(node: Option<bloodytoml.Node>) -> Option<u64> {
+    let n = node?
+    .Some(n.id())
+}
+
+/// The value as data. `Nothing` for an array, a table, and a value that no function gives.
+priv fn held_by(n: bloodytoml.Node) -> Held {
+    match n.kind() {
+        .Str => if n.as_str() is .Some(text) { .Text(text) } else { .Nothing }
+        .Int => if n.as_i64() is .Some(number) { .Whole(number) } else { .Nothing }
+        .Float => if n.as_f64() is .Some(number) { real(number) } else { .Nothing }
+        .Bool => if n.as_bool() is .Some(yes) { .Truth(yes) } else { .Nothing }
+        .DateTime => if n.as_datetime() is .Some(d) { .Time(moment_of(d)) } else { .Nothing }
+        .Array | .Table => .Nothing
+    }
+}
+
+priv fn moment_of(d: bloodytoml.DateTime) -> Moment {
+    let dated = d.date().is_some()
+    let timed = d.time().is_some()
+    let form: Form = if d.offset().is_some() { .Offset } else if !timed { .Date } else if dated { .Local } else { .Time }
+    let m = Moment { form: form, offset: (d.offset() ?? 0).to_i32(), ..NO_MOMENT }
+    if d.date() is .Some(day) {
+        m.year = day.year.to_u64()
+        m.month = day.month.to_u64()
+        m.day = day.day.to_u64()
+    }
+    if d.time() is .Some(clock) {
+        m.hour = clock.hour.to_u64()
+        m.minute = clock.minute.to_u64()
+        m.second = clock.second.to_u64()
+        let nano: u32 = clock.nano
+        m.nano = nano
+    }
+    // A leap second counts as 59 in `std.time`. Only the shown text tells it.
+    if "${d}".contains(":60") { m.second = 60 }
+    m
+}
+
+/// What every function of one node answers. Other nodes stand here as their numbers.
+@derive(Eq, Show)
+priv struct Seen {
+    priv id: u64
+    priv item: Item
+    priv len: u64
+    priv up: Option<u64>
+    priv index: Option<u64>
+    priv first: Option<u64>
+    priv next: Option<u64>
+    /// Whether there is a child after the last one.
+    priv past_end: bool
+    priv path: str
+    /// What `find` answers for `path`.
+    priv found: Option<u64>
+    /// What `get` of the table around it answers for the key.
+    priv got: Option<u64>
+    priv key_bytes: Option<Vec<u8>>
+    priv key_is: bool
+    priv raw: Vec<u8>
+    priv place: bloodytoml.Place
+    /// Which of `is_str`, `is_int` and so on say yes, in the order of `Kind`.
+    priv is: Vec<bool>
+    priv as_str: Option<str>
+    priv as_str_bytes: Option<Vec<u8>>
+    priv as_bool: Option<bool>
+    priv as_i64: Option<i64>
+    priv as_u64: Option<u64>
+    priv as_f64: Option<u64>
+    /// How a date or time shows itself.
+    priv shown: Option<str>
+}
+
+priv fn seen_all(root: bloodytoml.Node) -> Vec<Seen> {
+    let out: Vec<Seen> = []
+    while root.node(out.len()) is .Some(n) { out.push(seen(root, n)) }
+    out
+}
+
+priv fn seen(root: bloodytoml.Node, n: bloodytoml.Node) -> Seen {
+    let path = n.path()
+    let key = n.key() ?? ""
+    Seen {
+        id: n.id(),
+        item: item_of(n),
+        len: n.len(),
+        up: number_of(n.parent()),
+        index: n.index(),
+        first: number_of(n.at()),
+        next: number_of(n.next_sibling()),
+        past_end: n.at(n.len()).is_some() || n.at(std.u64.MAX).is_some(),
+        found: found_at(root, path),
+        path: path,
+        got: got_from(n, key),
+        key_bytes: if n.key_bytes() is .Some(bytes) { .Some(bytes.to_vec()) } else { .None },
+        key_is: n.key_is(key) && !n.key_is("${key}?"),
+        raw: n.raw().to_vec(),
+        place: n.place(),
+        is: [n.is_str(), n.is_int(), n.is_float(), n.is_bool(), n.is_datetime(), n.is_array(), n.is_table()],
+        as_str: n.as_str(),
+        as_str_bytes: if n.as_str_bytes() is .Some(bytes) { .Some(bytes.to_vec()) } else { .None },
+        as_bool: n.as_bool(),
+        as_i64: n.as_i64(),
+        as_u64: n.as_u64(),
+        as_f64: if n.as_f64() is .Some(number) { .Some(std.f64.to_bits(number)) } else { .None },
+        shown: if n.as_datetime() is .Some(d) { .Some("${d}") } else { .None },
+    }
+}
+
+priv fn found_at(root: bloodytoml.Node, path: str) -> Option<u64> {
+    match try root.find(path) {
+        .Ok(node) => number_of(node)
+        .Err(_) => .None
+    }
+}
+
+priv fn got_from(n: bloodytoml.Node, key: str) -> Option<u64> {
+    let up = n.parent()?
+    number_of(up.get(key))
+}
+
+/// Line and column of a place, both from 1. The column counts characters.
+priv fn place_of(text: [u8], offset: u64) -> bloodytoml.Place {
+    let place = bloodytoml.Place { line: 1, column: 1 }
+    for i in 0..offset {
+        if text[i] == '\n' {
+            place.line += 1
+            place.column = 1
+        } else if text[i] < 0x80 || text[i] >= 0xC0 {
+            place.column += 1
+        }
+    }
+    place
+}

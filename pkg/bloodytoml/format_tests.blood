@@ -1,0 +1,257 @@
+namespace bloodytoml
+
+/// The text `format` makes. A second time must change nothing more.
+priv fn tidied(text: str, options: FormatOptions = FormatOptions {}) -> str fails { Error } {
+    let once = format(text, options)?
+    assert format(once, options)? == once
+    once
+}
+
+test "format sets blanks, blank lines and the line break at the end" {
+    assert tidied("""
+
+
+        # Top
+          a=1   # one
+        "b"   =  'x'
+        # two \t
+
+
+        # three
+
+
+
+        [ t . "u v" ]#t
+
+          c . "d"=[1,2 ,3]
+
+
+        [[  r]]
+        [[r]]
+        # about s
+        [s]
+        """)? == """
+        # Top
+        a = 1 # one
+        b = 'x'
+        # two
+
+        # three
+
+        [t."u v"] #t
+
+        c.d = [1, 2, 3]
+
+        [[r]]
+
+        [[r]]
+
+        # about s
+        [s]
+
+        """
+}
+
+test "format leaves nothing of a text without content" {
+    assert tidied("")? == ""
+    assert tidied(" \n\t\n")? == ""
+    assert tidied("\n\n# only  ")? == "# only\n"
+    assert tidied("\u{feff}\n")? == "\u{feff}"
+    assert tidied("\u{feff}\na=1")? == "\u{feff}a = 1\n"
+}
+
+test "format keeps the way values are written" {
+    let text = "a = 0x1F\nb = +1_000\nc = 1e3\nd = 'C:\\x'\ne = \"\\u0041\"\nf = \"\"\"\n  x\\\n  y  \n\"\"\"\ng = 1979-05-27 07:32:00Z\n"
+    assert tidied(text)? == text
+}
+
+test "format writes keys without quotes where it can" {
+    assert tidied("'a' = 1\n\"b-c\".'d e'.\"\" = 2\n['x\"y']\n\"\\u0061\" = 3\n")? ==
+        "a = 1\nb-c.\"d e\".\"\" = 2\n\n[\"x\\\"y\"]\na = 3\n"
+}
+
+test "format uses the line breaks the text begins with" {
+    assert tidied("a=1\r\n\n[t]\nb=[1,#x\n2]\n")? == "a = 1\r\n\r\n[t]\r\nb = [\r\n    1, #x\r\n    2,\r\n]\r\n"
+    assert tidied("a=1\nb=2\r\n")? == "a = 1\nb = 2\n"
+    // Line breaks inside of a string are part of its value, so they stay and do not decide.
+    assert tidied("a = '''x\r\ny'''\nb=2\n")? == "a = '''x\r\ny'''\nb = 2\n"
+    assert tidied("\r\na = '''x\ny'''\nb = 1\n")? == "a = '''x\ny'''\r\nb = 1\r\n"
+}
+
+test "an array that does not fit gets one line for each element" {
+    let options = FormatOptions { width: 20 }
+    assert tidied("a = [1, 2, 3, 4, 50]", options)? == "a = [1, 2, 3, 4, 50]\n"
+    assert tidied("a = [1, 2, 3, 4, 500]", options)? == "a = [\n    1,\n    2,\n    3,\n    4,\n    500,\n]\n"
+    assert tidied("a = [\"ääää\", \"ööö\"]", options)? == "a = [\"ääää\", \"ööö\"]\n"
+    // A comment behind it does not count.
+    assert tidied("a = [1, 2] # a long comment", options)? == "a = [1, 2] # a long comment\n"
+    assert tidied("a = [[1, 2, 3], [4, 5, 6, 7, 8, 9]]", options)? ==
+        "a = [\n    [1, 2, 3],\n    [\n        4,\n        5,\n        6,\n        7,\n        8,\n        9,\n    ],\n]\n"
+    assert tidied("a = [[1, 2, 3], []]", FormatOptions { width: 12, indent: 2 })? == "a = [\n  [1, 2, 3],\n  [],\n]\n"
+}
+
+test "the comma and the brackets behind an array have to fit too" {
+    let text = "a = [[1, 2, 3], 1]\n"
+    assert tidied(text, FormatOptions { width: 14 })? == "a = [\n    [1, 2, 3],\n    1,\n]\n"
+    assert tidied(text, FormatOptions { width: 13 })? == "a = [\n    [\n        1,\n        2,\n        3,\n    ],\n    1,\n]\n"
+    let text = "a = { x = [1, 2] }\n"
+    assert tidied(text, FormatOptions { width: 18 })? == text
+    assert tidied(text, FormatOptions { width: 17 })? == "a = { x = [\n    1,\n    2,\n] }\n"
+}
+
+test "no empty line follows an opening bracket or stands before a closing one" {
+    assert tidied("a = [\n\n  1,\n\n]\n")? == "a = [\n    1,\n]\n"
+}
+
+test "a list over several lines stays one, with one element on each line" {
+    assert tidied("a = [\n1, 2,\n\n\n  3]\nb = [\n]\nc = {\n x=1, y=2}\nd = { x = 1, }\n")? ==
+        "a = [\n    1,\n    2,\n\n    3,\n]\nb = []\nc = {\n    x = 1,\n    y = 2,\n}\nd = { x = 1 }\n"
+}
+
+test "an inline table on one line stays on one line, because TOML 1.0 knows no other" {
+    let options = FormatOptions { width: 10, spec: .V1_0 }
+    assert tidied("a = {x=1,y.z=2,w={}}", options)? == "a = { x = 1, y.z = 2, w = {} }\n"
+    assert tidied("a = { x = [1, 2, 3] }", options)? == "a = { x = [\n    1,\n    2,\n    3,\n] }\n"
+}
+
+test "format keeps comments wherever they stand in brackets" {
+    assert tidied("""
+        a = [ # list
+        # before
+
+
+        # first
+        1 # one
+        # after one
+        , # comma
+        2, # two
+
+        # end
+
+        ] # a
+        b = [ # empty
+        ]
+        c = { # table
+          x = 1 # x
+          , y = [ 1 # y
+        ] }
+        """)? == """
+        a = [ # list
+            # before
+
+            # first
+            1, # one
+            # after one
+            # comma
+            2, # two
+
+            # end
+        ] # a
+        b = [ # empty
+        ]
+        c = { # table
+            x = 1, # x
+            y = [
+                1, # y
+            ],
+        }
+
+        """
+}
+
+test "a string over several lines does not fit on one" {
+    assert tidied("a = [\"\"\"x\ny\"\"\", 1]\nb = { c = '''\n''' }\n")? ==
+        "a = [\n    \"\"\"x\ny\"\"\",\n    1,\n]\nb = { c = '''\n''' }\n"
+}
+
+test "sort_keys orders pairs and tables and moves their comments with them" {
+    let options = FormatOptions { sort_keys: true }
+    assert tidied("""
+        # File
+
+        # about z
+        z.b = 1 # zb
+        z.a = 2
+        a = { d = 1, c = [3, 1] }
+        # last
+
+        # about t
+        [t]
+        y = 1
+
+        # about x
+        x = 2
+
+        [r]
+        [[q]]
+        n = 1
+        [q.s]
+        [[q]]
+        n = 0
+        [t.a]
+        """, options)? == """
+        # File
+
+        a = { c = [3, 1], d = 1 }
+        z.a = 2
+        # about z
+        z.b = 1 # zb
+        # last
+
+        [[q]]
+        n = 1
+
+        [q.s]
+
+        [[q]]
+        n = 0
+
+        [r]
+
+        # about t
+        [t]
+        # about x
+        x = 2
+        y = 1
+
+        [t.a]
+
+        """
+    assert tidied("t = {\n  # b\n  b = 1, # bb\n\n  a = 2\n}\n", options)? ==
+        "t = {\n    a = 2,\n    # b\n    b = 1, # bb\n}\n"
+}
+
+test "format_into adds to what is there and leaves it alone when it fails" {
+    let out = std.bytes.Bytes.new()
+    out.push_str("# made\n")
+    format_into("a=1", mut out)?
+    assert out.to_str()? == "# made\na = 1\n"
+    assert (try format_into("a=", mut out)) is .Err(Error { kind: .Expected { what: .Value }, .. })
+    assert (try format_into("t = {\n}", mut out, spec: .V1_0)) is .Err(Error { kind: .NeedsNewerSpec, .. })
+    assert out.to_str()? == "# made\na = 1\n"
+}
+
+test "a huge indent is cut to a sane one and total indent is capped at 1,600" {
+    let options = FormatOptions { indent: std.u64.MAX, width: 0 }
+    let text = tidied("a = [[1]]", options)?
+    assert text.lines()[2] == "${std.text.repeat(" ", 200)}1,"
+    let deep = "a = ${std.text.repeat("[", 20)}1${std.text.repeat("]", 20)}"
+    let capped = tidied(deep, options)?
+    assert capped.lines()[20] == "${std.text.repeat(" ", 1_600)}1,"
+}
+
+test "format enforces DoS limits from FormatOptions" {
+    assert (try format("a = 1\nb = 2\n", max_input_bytes: 5)) is .Err(Error { kind: .InputTooLarge { max: 5 }, .. })
+    assert (try format("a = [[[1]]]", max_depth: 2)) is .Err(Error { kind: .TooDeep { max: 2 }, .. })
+    assert (try format("a = [1, 2, 3]", max_nodes: 3)) is .Err(Error { kind: .TooManyNodes { max: 3 }, .. })
+}
+
+test "format handles deep structures iteratively" {
+    let depth: u64 = 5_000
+    let deep_arr = "a = ${std.text.repeat("[", depth)}1${std.text.repeat("]", depth)}\n"
+    let formatted_arr = format(deep_arr, width: 20, indent: 1, max_depth: 6_000, max_nodes: 20_000)?
+    assert format(formatted_arr, width: 20, indent: 1, max_depth: 6_000, max_nodes: 20_000)? == formatted_arr
+    let deep_tbl = "[${std.text.repeat("a.", depth)}b]\nx = 1\n"
+    let formatted_tbl = format(deep_tbl, sort_keys: true, max_depth: 6_000, max_nodes: 20_000)?
+    assert formatted_tbl == deep_tbl
+}

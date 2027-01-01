@@ -1,0 +1,153 @@
+/// Names with dots, such as `server.ports[2]`.
+///
+/// Keys are written as in TOML, so `site."example.com".port` has three. `[2]` is the third element of
+/// an array and `[-1]` the last one.
+namespace bloodytoml
+
+/// One part of a name.
+@derive(Eq)
+priv enum Step {
+    Key { name: str }
+    Index { index: i64 }
+}
+
+/// The name is not written right from this byte on.
+@derive(Copy, Eq)
+priv struct BadName { priv at: u64 }
+
+priv fn steps_of(name: str) -> Vec<Step> fails { BadName } {
+    let steps: Vec<Step> = []
+    let b: [u8] = name
+    let store = new_store()
+    let marks = Marks { key_ends: [], text_stops: [] }
+    mark_text(mut marks, b)
+    let s = source_of(marks, b)
+    let at: u64 = 0
+    while at < b.len() {
+        if b[at] == '[' {
+            let from = at + 1
+            let end = std.bytes.find_byte(b, from, b.len(), ']')
+            if end == b.len() { fail BadName { at: at } }
+            let index = std.num.parse_i64_bytes(b[from..end]) catch { _ => fail BadName { at: from } }
+            steps.push(.Index(index))
+            at = end + 1
+            continue
+        }
+        if !steps.is_empty() {
+            if b[at] != '.' { fail BadName { at: at } }
+            at += 1
+        }
+        let (key, end) = read_key(mut store, s, at, .V1_1) catch { Stop { .. } => fail BadName { at: at } }
+        steps.push(.Key(text_of(name_bytes(store, b, key))))
+        at = end
+    }
+    if steps.is_empty() { fail BadName { at: 0 } }
+    steps
+}
+
+/// The node one step further. Nothing when there is none, also below a value that is no table.
+priv fn step_from(store: Store, src: [u8], id: u32, step: Step) -> Option<u32> {
+    let node = Node { store: store, src: src, id: id }
+    match step {
+        .Key { name } => if node.is_table() { lookup(store, src, id, name) } else { .None }
+        .Index { index } => {
+            if !node.is_array() { return .None }
+            let from_end = index < 0
+            let count = index.unsigned_abs()
+            if from_end && count > node.len() { return .None }
+            let place = if from_end { node.len() - count } else { count }
+            .Some(node.at(place)?.id)
+        }
+    }
+}
+
+/// The value at the end of a name with dots, such as `server.ports[2]`. Nothing when there is none.
+/// Fails with [[ErrorKind]] `BadName` when the name is not written right, at its place in the name.
+pub fn Node.find(n: Node, name: str) -> Option<Node> from { n } fails { Error } {
+    let steps = steps_of(name) catch { BadName { at } => fail name_error(name, at) }
+    let id = n.id
+    for i in 0..steps.len() {
+        let .Some(next) = step_from(n.store, n.src, id, steps[i]) else { return .None }
+        id = next
+    }
+    .Some(Node { store: n.store, src: n.src, id: id })
+}
+
+/// `key` the way it is written in a name with dots: quoted when it is not made of letters, digits,
+/// `_` and `-` only.
+pub fn quote_key(key: str) -> str {
+    let out = std.bytes.Bytes.new()
+    push_key(mut out, key)
+    text_of(out)
+}
+
+priv fn is_bare(key: [u8]) -> bool {
+    for i in 0..key.len() { if !is_bare_byte(key[i]) { return false } }
+    !key.is_empty()
+}
+
+priv fn is_bare_byte(c: u8) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-'
+}
+
+priv fn push_key(mut out: std.bytes.Bytes, key: [u8]) {
+    if is_bare(key) { out.push_bytes(key) } else { push_basic(mut out, key) }
+}
+
+/// Writes a string in double quotes on one line.
+priv fn push_basic(mut out: std.bytes.Bytes, text: [u8]) {
+    out.push_byte('"')
+    for i in 0..text.len() {
+        let c = text[i]
+        if c == '"' || c == '\\' {
+            out.push_byte('\\')
+            out.push_byte(c)
+        } else if c == '\n' {
+            out.push_str("\\n")
+        } else if c == '\t' {
+            out.push_str("\\t")
+        } else if c == '\r' {
+            out.push_str("\\r")
+        } else if c < 0x20 || c == 0x7F {
+            out.push_str("\\u00")
+            out.push_byte(hex_digit(c >> 4))
+            out.push_byte(hex_digit(c & 15))
+        } else {
+            out.push_byte(c)
+        }
+    }
+    out.push_byte('"')
+}
+
+priv fn hex_digit(value: u8) -> u8 { if value < 10 { '0' + value } else { 'A' + (value - 10) } }
+
+/// Full name of a node of a complete document.
+priv fn path_to(store: Store, src: [u8], id: u32) -> str {
+    if id == 0 { return "" }
+    let depth: u64 = 0
+    let at = id
+    while at != 0 {
+        depth += 1
+        at = store.nodes[at.to_u64()].parent
+    }
+    let chain = Vec.with_capacity<u32>(depth)
+    at = id
+    while at != 0 {
+        chain.push(at)
+        at = store.nodes[at.to_u64()].parent
+    }
+    let out = std.bytes.Bytes.with_capacity(depth * 4)
+    let root = Node { store: store, src: src, id: 0 }
+    for i in 0..chain.len() {
+        let node = Node { store: root.store, src: root.src, id: chain[chain.len() - 1 - i] }
+        if node.key_bytes() is .Some(key) {
+            if !out.is_empty() { out.push_byte('.') }
+            push_key(mut out, key)
+        } else {
+            out.push_byte('[')
+            out.push_u64(node.index() ?? 0)
+            out.push_byte(']')
+        }
+    }
+    text_of(out)
+}

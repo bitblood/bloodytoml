@@ -1,0 +1,233 @@
+namespace bloodytoml_rules
+
+// A rule can hold because nothing hard was drawn. So these tests count what the maker, the wrong
+// texts and the damage reach.
+
+/// What a made text can have, and how to see it in the text and its tree.
+@derive(Copy, Eq, Show)
+enum Trait {
+    Mark
+    OnlyShortBreaks
+    OnlyLongBreaks
+    NoLastBreak
+    NothingInIt
+    OnlyComments
+    Comments
+    NeedsNewer
+    SubTableFirst
+    TablesBetween
+    HeaderInDotted
+    DottedAfterHeader
+    ListInList
+    ListInterrupted
+    EmptyTable
+    NineKeys
+    ManyKeys
+    FiveLevels
+    EmptyKey
+    KeyWithDot
+    KeyWrittenInTwoWays
+    ArrayOverLines
+    CommentInArray
+    LastComma
+    TableOverLines
+    Escape
+    Fold
+    QuotesAtEnd
+    ApostrophesAtEnd
+    LongBreakInString
+    Nothing0
+    FourBytes
+    LongerThanAWord
+    SmallestInteger
+    LargestInteger
+    PlusSign
+    Underscore
+    ZerosInFront
+    MinusZero
+    Infinity
+    NotANumber
+    Subnormal
+    LongFloat
+    LeapSecond
+    NineDigitsAndMore
+    BlankInDate
+    SmallLetters
+    UnknownOffset
+    NoSeconds
+    YearZero
+    LeapDay
+}
+
+const TRAITS: [Trait; 49] = [
+    .Mark, .OnlyShortBreaks, .OnlyLongBreaks, .NoLastBreak, .NothingInIt, .OnlyComments, .Comments, .NeedsNewer,
+    .SubTableFirst, .TablesBetween, .HeaderInDotted, .DottedAfterHeader, .ListInList, .ListInterrupted, .EmptyTable,
+    .NineKeys, .ManyKeys, .FiveLevels, .EmptyKey, .KeyWithDot, .KeyWrittenInTwoWays, .ArrayOverLines, .CommentInArray,
+    .LastComma, .TableOverLines, .Escape, .Fold, .QuotesAtEnd, .ApostrophesAtEnd, .LongBreakInString, .Nothing0,
+    .FourBytes, .LongerThanAWord, .SmallestInteger, .LargestInteger, .PlusSign, .Underscore, .ZerosInFront, .MinusZero,
+    .Infinity, .NotANumber, .Subnormal, .LongFloat, .LeapSecond, .NineDigitsAndMore, .BlankInDate, .SmallLetters,
+    .UnknownOffset, .NoSeconds,
+]
+
+fn has(m: Made, what: Trait) -> bool {
+    let text: view str = m.text
+    match what {
+        .Mark => text.starts_with("\u{FEFF}")
+        .OnlyShortBreaks => text.contains("\n") && !text.contains("\r\n")
+        .OnlyLongBreaks => text.contains("\r\n") && std.text.count(text, "\n") == std.text.count(text, "\r\n")
+        .NoLastBreak => m.tree.len() > 1 && !text.ends_with("\n")
+        .NothingInIt => text.is_empty()
+        .OnlyComments => m.tree.len() == 1 && !m.comments.is_empty()
+        .Comments => m.comments.len() > 3
+        .NeedsNewer => m.newer.is_some()
+        _ => {
+            for i in 1..m.tree.len() { if item_has(m, i, what) { return true } }
+            false
+        }
+    }
+}
+
+fn item_has(m: Made, i: u64, what: Trait) -> bool {
+    let item: view Item = m.tree[i]
+    let raw: view str = m.text[item.span.start..item.span.end]
+    let key = if item.key_span is .Some(span) { m.text[span.start..span.end].clone() } else { "" }
+    let named = if item.key_span is .Some(span) { span.start } else { 0 }
+    let children = item.children.len()
+    let table = item.kind == .Table
+    let list = item.kind == .Array && item.style == .Header
+    match what {
+        .SubTableFirst => table && item.style == .Header && children > 0 && named > 0 && named < item.span.start
+        .TablesBetween => children > 1 && !list && item.children[children - 1] - item.children[0] > size_below(m, item.children[0]) * children
+        .HeaderInDotted => table && item.style == .Dotted && item.children.any({ c => m.tree[c].style == .Header })
+        .DottedAfterHeader => item.style == .Dotted && line_of(m.text, named).starts_with("[")
+        .ListInList => list && children > 1 && m.tree[item.parent].style == .Header && item.parent > 0 && m.tree[m.tree[item.parent].parent].kind == .Array
+        .ListInterrupted => list && children > 1 && item.children[1] - item.children[0] > size_below(m, item.children[0]) + 1
+        .EmptyTable => table && children == 0
+        .NineKeys => table && children > 8
+        .ManyKeys => table && children > 256
+        .FiveLevels => deepest(m.tree) >= 5
+        .EmptyKey => item.key == .Some("")
+        .KeyWithDot => item.key is .Some(name) && name.contains(".")
+        .KeyWrittenInTwoWays => key.starts_with("'") && !item.children.is_empty() && m.text.contains("\"${key[1..key.len() - 1]}\"")
+        .ArrayOverLines => item.kind == .Array && item.style == .Inline && raw.contains("\n")
+        .CommentInArray => item.kind == .Array && item.style == .Inline && raw.contains("#") && children == 0
+        .LastComma => item.kind == .Array && item.style == .Inline && raw.contains(",]") && children > 0
+        .TableOverLines => table && item.style == .Inline && raw.starts_with("{\n")
+        .Escape => item.style == .Basic && raw.contains("\\u")
+        .Fold => item.style == .MultilineBasic && raw.contains("\\\n")
+        .QuotesAtEnd => item.style == .MultilineBasic && raw.len() > 9 && raw.ends_with("\"\"\"\"\"")
+        .ApostrophesAtEnd => item.style == .MultilineLiteral && raw.len() > 9 && raw.ends_with("'''''")
+        .LongBreakInString => item.style == .MultilineBasic && raw.contains("\r\n")
+        _ => value_has(item.held, raw, what)
+    }
+}
+
+fn value_has(held: Held, raw: str, what: Trait) -> bool {
+    match held {
+        .Text(text) => match what {
+            .Nothing0 => text.contains("\u{0}")
+            .FourBytes => raw.contains("\u{1F600}")
+            .LongerThanAWord => text.len() > 64
+            _ => false
+        }
+        .Whole(number) => match what {
+            .SmallestInteger => number == std.i64.MIN
+            .LargestInteger => number == std.i64.MAX
+            .PlusSign => raw.starts_with("+")
+            .Underscore => raw.contains("_")
+            .ZerosInFront => raw.starts_with("0x00")
+            _ => false
+        }
+        .Real(bits) => match what {
+            .MinusZero => bits == 1 << 63
+            .Infinity => bits == 0x7FF0_0000_0000_0000
+            .NotANumber => bits == NAN_BITS
+            .Subnormal => bits > 0 && bits < 1 << 52
+            .LongFloat => raw.len() > 100
+            _ => false
+        }
+        .Time(m) => match what {
+            .LeapSecond => m.second == 60
+            .NineDigitsAndMore => raw.len() > 40
+            .BlankInDate => raw.contains(" ")
+            .SmallLetters => raw.contains("t") && raw.ends_with("z")
+            .UnknownOffset => raw.ends_with("-00:00")
+            .NoSeconds => m.form == .Time && raw.len() == 5
+            .YearZero => m.form != .Time && m.year == 0
+            .LeapDay => m.month == 2 && m.day == 29
+            _ => false
+        }
+        .Truth(_) | .Nothing => false
+    }
+}
+
+/// How many nodes are named right after this one and belong to it.
+fn size_below(m: Made, id: u64) -> u64 {
+    let out: u64 = 0
+    for child in m.tree[id].children { out += 1 + size_below(m, child) }
+    out
+}
+
+fn line_of(text: str, at: u64) -> str {
+    let start = at
+    while start > 0 && text.byte(start - 1) != '\n' { start -= 1 }
+    text[start..at + 1].trim()
+}
+
+test "the maker reaches every way to write a text" {
+    let counts = Vec.filled<u64>(TRAITS.len(), 0)
+    let styles: [bloodytoml.Style; 12] = [
+        .Plain, .Basic, .Literal, .MultilineBasic, .MultilineLiteral, .Hex, .Octal, .Binary, .Inline, .Header, .Dotted, .Implicit,
+    ]
+    let by_style = Vec.filled<u64>(12, 0)
+    for i in 0..3000 {
+        let t = std.tape.fresh(i)
+        let made = draw_made(mut t)
+        for j in 0..TRAITS.len() { if has(made, TRAITS[j]) { counts[j] += 1 } }
+        for item in made.tree { for j in 0..12 { if item.style == styles[j] { by_style[j] += 1 } } }
+    }
+    let rare = ""
+    for j in 0..TRAITS.len() { if counts[j] < 5 { rare.push("${TRAITS[j]}: ${counts[j]}\n") } }
+    for j in 0..12 { if by_style[j] < 100 { rare.push("${styles[j]}: ${by_style[j]}\n") } }
+    assert rare == ""
+}
+
+test "wrong texts reach every rule" {
+    let counts = Vec.filled<u64>(FAULTS.len(), 0)
+    for i in 0..2000 {
+        let t = std.tape.fresh(i)
+        let spec = draw_spec(mut t)
+        let wrong = draw_wrong(mut t, spec, 6)
+        for j in 0..FAULTS.len() { if wrong.fault == FAULTS[j] { counts[j] += 1 } }
+    }
+    let rare = ""
+    for j in 0..FAULTS.len() { if counts[j] < 20 { rare.push("${FAULTS[j]}: ${counts[j]}\n") } }
+    assert rare == ""
+}
+
+test "damaged texts reach every error, and many of them are still read" {
+    let names: [str; 20] = [
+        "NotUtf8", "ControlCharacter", "Expected.Key", "Expected.Equals", "Expected.Value", "Expected.EndOfLine",
+        "Expected.CommaOrBracket", "Expected.CommaOrBrace", "Expected.ClosingBracket", "UnclosedString", "UnclosedArray",
+        "UnclosedTable", "BadEscape", "BadNumber", "NumberTooLarge", "BadDateTime", "NeedsNewerSpec", "DuplicateKey",
+        "TableTwice", "NotATable",
+    ]
+    let counts = Vec.filled<u64>(20, 0)
+    let read: u64 = 0
+    let all: u64 = 8000
+    for i in 0..all {
+        let t = std.tape.fresh(i)
+        let spec = draw_spec(mut t)
+        match try bloodytoml.parse(draw_bytes(mut t, spec), spec: spec) {
+            .Ok(_) => read += 1
+            .Err(e) => {
+                let kind = "${e.kind}"
+                for j in 0..20 { if kind.contains(names[j]) { counts[j] += 1 } }
+            }
+        }
+    }
+    let rare = ""
+    for j in 0..20 { if counts[j] < 5 { rare.push("${names[j]}: ${counts[j]}\n") } }
+    assert rare == ""
+    assert read * 5 > all && read * 2 < all
+}

@@ -1,0 +1,154 @@
+/// Random texts, values and names for the seeded tests of [[Editor]] and [[format]].
+namespace bloodytoml
+
+/// Writes random TOML. The same seed gives the same text.
+priv struct Sampler {
+    priv tape: std.Tape
+    priv newline: str
+    /// How many comments there are so far. Each gets a number of its own.
+    priv notes: u64
+    /// Chooses among this many keys. With few of them the same tables come up again and again.
+    priv keys: u64
+}
+
+priv fn sampler(seed: u64) -> Sampler { Sampler { tape: std.tape.fresh(seed), newline: "\n", notes: 0, keys: 14 } }
+
+priv fn sample_pick(mut s: Sampler, count: u64) -> u64 { s.tape.pick(count) }
+
+priv fn sample_of(mut s: Sampler, from: [str]) -> str { from[sample_pick(mut s, from.len())].clone() }
+
+/// A text with up to `lines` lines: tables in any order, brackets over several lines, and comments
+/// wherever they may stand. A line the reader refuses is left out.
+priv fn sample_text(mut s: Sampler, lines: u64, options: Options) -> str {
+    s.newline = if sample_pick(mut s, 4) == 0 { "\r\n" } else { "\n" }
+    s.keys = if sample_pick(mut s, 2) == 0 { 3 } else { 14 }
+    let text = if options.spec == .V1_1 && sample_pick(mut s, 8) == 0 { "\u{feff}" } else { "" }
+    let doc = Doc.new()
+    for _ in 0..sample_pick(mut s, lines + 1) {
+        let longer = text.clone()
+        longer.push(sample_line(mut s))
+        longer.push(if sample_pick(mut s, 20) == 0 { "\n" } else { s.newline.clone() })
+        if (try doc.parse_into(longer, options)).is_ok() { text = longer }
+    }
+    if sample_pick(mut s, 4) == 0 && text.ends_with(s.newline) { text[0..text.len() - s.newline.len()].clone() } else { text }
+}
+
+priv fn sample_line(mut s: Sampler) -> str {
+    let line = sample_of(mut s, ["", "", "", "  ", "\t"])
+    let end = match sample_pick(mut s, 4) {
+        0 => " ${sample_note(mut s)}"
+        1 => sample_of(mut s, [" ", "\t", "  "])
+        _ => ""
+    }
+    match sample_pick(mut s, 15) {
+        0 | 1 => return line
+        2 | 3 => return "$line${sample_note(mut s)}"
+        4 | 5 | 6 => {
+            let blank = sample_of(mut s, ["", "", " "])
+            line.push("[$blank${sample_name(mut s)}$blank]$end")
+        }
+        7 | 8 => line.push("[[${sample_name(mut s)}]]$end")
+        _ => line.push("${sample_name(mut s)}${sample_equals(mut s)}${sample_raw(mut s, 0)}$end")
+    }
+    line
+}
+
+/// A comment that looks like something else, with its number.
+priv fn sample_note(mut s: Sampler) -> str {
+    s.notes += 1
+    "${sample_of(mut s, ["#", "# ", "# ", "#\t"])}${s.notes}${sample_of(mut s, ["", "", "", " ", " ], }", " \"", " '''", " #", " a = 1", " ä\t"])}"
+}
+
+priv fn sample_equals(mut s: Sampler) -> str { sample_of(mut s, [" = ", " = ", "=", "  =", "= "]) }
+
+/// A key as a text would have it. Several stand for the same.
+priv fn sample_key(mut s: Sampler) -> str {
+    let keys: [str] = ["a", "b", "\"a\"", "a", "b", "c", "d", "'b'", "\"\\u0061\"", "\"x.y\"", "'x y'", "\"\"", "1", "\"q\\\"\\\\\""]
+    keys[sample_pick(mut s, s.keys)].clone()
+}
+
+/// A key, or up to three of them with dots.
+priv fn sample_name(mut s: Sampler) -> str {
+    let name = sample_key(mut s)
+    for _ in 0..sample_pick(mut s, 4) / 2 + sample_pick(mut s, 3) / 2 { name.push("${sample_of(mut s, [".", ".", " . "])}${sample_key(mut s)}") }
+    name
+}
+
+/// A value as a text would have it.
+priv fn sample_raw(mut s: Sampler, depth: u64) -> str {
+    let n = s.newline.clone()
+    match sample_pick(mut s, if depth < 3 { 10 } else { 6 }) {
+        0 => sample_of(mut s, ["1", "-7", "+1_000", "0x1F", "0o7", "0b1", "0"])
+        1 => sample_of(mut s, ["1.50", "-0.0", "1e3", "inf", "-nan", "+6.0E-2"])
+        2 => sample_of(mut s, ["true", "false", "1979-05-27", "07:32:00", "07:32", "1979-05-27 07:32:00.5Z"])
+        3 | 4 => sample_of(mut s, ["\"s\"", "\"\"", "'#no'", "\"a, \\\" ]\"", "'}'", "\"ä\\n\"", "\"\\u0041\""])
+        5 => sample_of(mut s, ["\"\"\"$n x$n$n y\"\"\"", "'''# no$n'''", "\"\"\"\"q\"\"\"\"", "\"\"\"a \\$n$n b\"\"\""])
+        _ => sample_brackets(mut s, depth)
+    }
+}
+
+priv fn sample_brackets(mut s: Sampler, depth: u64) -> str {
+    let table = sample_pick(mut s, 2) == 0
+    // Whether there are line breaks and comments between the entries.
+    let broken = sample_pick(mut s, 2) == 0
+    let raw = if table { "{" } else { "[" }
+    raw.push(sample_gap(mut s, broken))
+    let count = sample_pick(mut s, 4)
+    for i in 0..count {
+        if table { raw.push("${sample_name(mut s)}${sample_equals(mut s)}") }
+        raw.push(sample_raw(mut s, depth + 1))
+        raw.push(sample_gap(mut s, broken && sample_pick(mut s, 2) == 0))
+        if i + 1 < count || (broken && sample_pick(mut s, 2) == 0) { raw.push(",${sample_gap(mut s, broken)}") }
+    }
+    raw.push(if table { "}" } else { "]" })
+    raw
+}
+
+/// What stands between brackets, values and commas.
+priv fn sample_gap(mut s: Sampler, broken: bool) -> str {
+    if !broken { return sample_of(mut s, ["", "", " ", " ", "  "]) }
+    let blanks = sample_of(mut s, ["", "  ", "  ", "    ", "\t"])
+    let n = s.newline.clone()
+    match sample_pick(mut s, 7) {
+        0 => ""
+        1 => " "
+        2 | 3 => "$n$blanks"
+        4 => "$n$n$blanks"
+        5 => " ${sample_note(mut s)}$n$blanks"
+        _ => "$n$blanks${sample_note(mut s)}$n$blanks"
+    }
+}
+
+/// A key without quotes, for values and for `rename`.
+priv fn sample_plain_key(mut s: Sampler) -> str { sample_of(mut s, ["a", "b", "c", "d", "x.y", "x y", "", "1", "q\"\\", "new"]) }
+
+priv fn sample_value(mut s: Sampler, depth: u64) -> Value {
+    match sample_pick(mut s, if depth < 3 { 9 } else { 5 }) {
+        0 => .Int(s.tape.int_span(-3, 3))
+        1 => {
+            let numbers: [f64] = [0.5, -0.0, 1.0e300, std.f64.NAN, std.f64.INFINITY]
+            .Float(numbers[sample_pick(mut s, 5)])
+        }
+        2 => .Bool(s.tape.bool())
+        3 => {
+            let text = sample_of(mut s, ["2026-01-02", "23:59:60", "2026-01-02T03:04:05.6+01:30"])
+            if DateTime.parse(text) is .Some(moment) { .DateTime(moment) } else { .Str(move text) }
+        }
+        4 => .Str(sample_of(mut s, ["", "s", "two\nlines", "\"\\#", "ä\u{1b}\u{7f}", "\r\n", " tab\t"]))
+        5 | 6 => {
+            let items: Vec<Value> = []
+            for _ in 0..sample_pick(mut s, 4) { items.push(sample_value(mut s, depth + 1)) }
+            .Array(move items)
+        }
+        _ => sample_table(mut s, depth)
+    }
+}
+
+priv fn sample_table(mut s: Sampler, depth: u64) -> Value {
+    let table = Table.new()
+    for _ in 0..sample_pick(mut s, 4) {
+        let key = sample_plain_key(mut s)
+        let _ = table.insert(move key, sample_value(mut s, depth + 1))
+    }
+    .Table(move table)
+}

@@ -1,0 +1,569 @@
+/// Changing a text while its comments, its blanks and everything else in it stay.
+///
+/// The reader is the only one that knows TOML. It says where every value stands, an edit puts bytes
+/// there, and the reader reads the new text before that takes the place of the old one.
+namespace bloodytoml
+
+/// Why an edit was refused. The text is the same as before.
+@sealed
+@derive(Eq)
+pub struct EditError {
+    pub kind: EditErrorKind
+    /// Full name of the value this is about, or the name that was given.
+    pub key: str
+}
+
+@derive(Eq, Show)
+pub enum EditErrorKind {
+    /// The name is not written right, see [[Node.find]].
+    BadName
+    /// There is no value with this name.
+    Missing
+    /// The name asks for a key of something that is no table.
+    NotATable
+    /// The name asks for an element of something that is no array, or `push` and `insert` got one.
+    NotAnArray
+    /// The array has only this many elements.
+    OutOfRange { len: u64 }
+    /// Another value of the same table has the new key.
+    KeyTaken
+    /// An element of an array has no key that could change.
+    NoKey
+    /// The array is made of `[[headers]]`, so only tables fit in.
+    OnlyTables
+    /// The text for [[Editor.set_raw]] is not one value. The place is counted in that text.
+    BadValue { error: Error }
+    /// A comment cannot hold line breaks and other control characters. Tabs are fine.
+    BadComment
+    /// Something else follows on the same line, or the table has no line of its own.
+    NoLine
+    /// The new text breaks a limit of [[Options]].
+    Refused { why: ErrorKind }
+    /// The new text would not say what was asked for. This is a mistake in this library.
+    Mismatch
+}
+
+impl Show for EditError {
+    fn show(e: EditError, mut out: str) {
+        if !e.key.is_empty() { out.push("`${e.key}`: ") }
+        out.push(e.kind.explain())
+    }
+}
+
+/// One sentence without a full stop.
+pub fn EditErrorKind.explain(kind: EditErrorKind) -> str {
+    match kind {
+        .BadName => "this is not a name such as `server.ports[2]`"
+        .Missing => "there is no such value"
+        .NotATable => "this is not a table, so it has no keys"
+        .NotAnArray => "this is not an array, so it has no elements"
+        .OutOfRange { len } => "the array has ${len} elements, so this place is outside"
+        .KeyTaken => "another value has this key"
+        .NoKey => "an element of an array has no key"
+        .OnlyTables => "the array is made of `[[headers]]`, so only tables fit in"
+        .BadValue { error } => "this is not one TOML value: ${error}"
+        .BadComment => "a comment is one line without control characters"
+        .NoLine => "a comment has no place behind this"
+        .Refused { why } => "the changed text would be refused: ${why.explain()}"
+        .Mismatch => "the changed text would not say what was asked for"
+    }
+}
+
+/// A text that can be changed value by value.
+///
+/// An edit changes one place and leaves all other bytes alone. Then it reads the whole text again, so
+/// the text is right at any time, and [[Editor.root]] shows the new values. An edit that fails changes
+/// nothing. A text that was opened as TOML 1.0 stays TOML 1.0.
+///
+/// Names are written as for [[Node.find]]: `server.ports[2]`, `site."example.com".port`, `list[-1]`.
+@sealed
+pub struct Editor {
+    priv doc: Doc
+    /// Reads the text an edit makes. It trades places with `doc` when everything is right.
+    priv spare: Doc
+    priv options: Options
+}
+
+pub fn Editor.open(text: str, options: Options = Options {}) -> Editor fails { Error } {
+    Editor { doc: parse(text, options)?, spare: Doc.new(), options: options }
+}
+
+/// The values as they are now.
+pub fn Editor.root(e: Editor) -> Node from { e } { e.doc.root() }
+
+/// The text as it is now.
+pub fn Editor.text(e: Editor) -> str { text_of(e.doc.raw()) }
+
+/// Gives a value to a name. When it holds this value already, nothing changes, however it is written.
+/// An old value is replaced where it stands, and the comment behind it stays.
+///
+/// A new key goes
+///
+/// - into a table with a header, and into the top of the document: below the last pair there, with the
+///   same indentation. Without pairs: below the header and the comments right under it, and at the top
+///   above the first header and the comments that lead to it;
+/// - into brackets: behind the last entry, set apart like the others;
+/// - into a table made by dotted keys: below the last of them, as one more dotted key;
+/// - into a table that is only part of longer headers: under a header of its own above the first one;
+/// - into a table that is not there yet: under a new header, below everything that belongs to the
+///   table around it, which is the end of the text when that is the document.
+///
+/// A `Table` as a new value gets a header too, and its pairs one line each. In brackets, next to dotted
+/// keys and inside of another value it stands on one line.
+///
+/// A table with a header keeps this header when it gets another `Table`. Its lines and all other headers
+/// of it go, with the comments in them. Any other value in its place becomes a pair of the table around
+/// it. An array made of `[[headers]]` keeps them as long as it holds only tables.
+pub fn Editor.set(mut e: Editor, name: str, value: Value) -> () fails { EditError } {
+    let goal = goal_of(e.doc, name)?
+    if goal is .There(id) { if holds(numbered(e.doc.root(), id), value) { return () } }
+    let text = std.bytes.Bytes.new()
+    push_inline(mut text, value)
+    e.put(name, goal, Fresh { text: text, value: .Some(value), raw_doc: .None }, nodes_in(value))?
+    e.expect(name, value)?
+}
+
+/// Gives a value to a name as [[Editor.set]] does, but written the way you want it: `0x1F`, `'C:\x'`,
+/// an array over several lines. A new key always becomes a pair. When replacing an element of a
+/// `[[header]]` array, an inline table literal is expanded into pairs under its header, preserving the
+/// raw spellings of its keys and values.
+pub fn Editor.set_raw(mut e: Editor, name: str, toml: str) -> () fails { EditError } {
+    let goal = goal_of(e.doc, name)?
+    let bytes: [u8] = toml
+    let max_bytes = std.num.min(e.options.max_input_bytes, LARGEST_TEXT)
+    if bytes.len() > max_bytes {
+        fail EditError { kind: .Refused(.InputTooLarge { max: max_bytes }), key: name.clone() }
+    }
+    let (span, parsed) = match try value_in(bytes, e.options) {
+        .Ok(found) => found
+        .Err(error) => match error.kind {
+            .InputTooLarge { .. } | .TooDeep { .. } | .TooManyNodes { .. } | .LookalikeKeys =>
+                fail EditError { kind: .Refused(error.kind.clone()), key: name.clone() }
+            _ => fail EditError { kind: .BadValue(error.clone()), key: name.clone() }
+        }
+    }
+    let text = bytes[span.start..span.end]
+    let nodes = parsed.node_count() - 1
+    let expanded_header = is_header_element(e.doc, goal) && parsed.root().at(0) is .Some(v) && v.is_table()
+    e.put(name, goal, Fresh { text: text, value: .None, raw_doc: .Some(parsed) }, nodes)?
+    let id = e.found(name)?
+    if expanded_header {
+        let .Some(want) = parsed.root().at(0) else { fail mismatch(name) }
+        if !holds(numbered(e.spare.root(), id), want.to_value()) { fail mismatch(name) }
+    } else if !std.bytes.eq(numbered(e.spare.root(), id).raw(), text) {
+        fail mismatch(name)
+    }
+    e.accept()
+}
+
+priv fn is_header_element(doc: Doc, goal: Goal) -> bool {
+    let .There { id } = goal else { return false }
+    let node = numbered(doc.root(), id)
+    if !node.is_table() || node.style() != .Header { return false }
+    if node.parent() is .Some(up) { up.is_array() } else { false }
+}
+
+/// Adds an element behind the last one of an array. A new `[[header]]` goes below everything that
+/// belongs to the last one.
+pub fn Editor.push(mut e: Editor, name: str, value: Value) -> () fails { EditError } {
+    let id = there(e.doc, name)?
+    e.add_element(name, id, numbered(e.doc.root(), id).len(), value)?
+}
+
+/// Adds an element to an array, so that it has this index afterwards.
+pub fn Editor.insert(mut e: Editor, name: str, index: u64, value: Value) -> () fails { EditError } {
+    let id = there(e.doc, name)?
+    e.add_element(name, id, index, value)?
+}
+
+/// Takes a value away. Answers false when there is none with this name.
+///
+/// - A pair goes with its line and the comment on it, an element with its comma.
+/// - A table goes with all its headers, wherever they are, and with the comments between their pairs
+///   and right below them.
+/// - Comments on the lines above stay, and so do those with an empty line before them.
+/// - Empty lines before and after it become those of one side.
+///
+/// Nothing else goes. When this was the last thing that made the table or array around it, that stays
+/// empty: `a.b = 1` leaves `a = {}`, `[a.b]` leaves `[a]`, and the last `[[a]]` leaves `a = []`.
+pub fn Editor.remove(mut e: Editor, name: str) -> bool fails { EditError } {
+    let goal = goal_of(e.doc, name) catch {
+        EditError { kind, key } => {
+            if kind is .BadName { fail EditError { kind: .BadName, key: key.clone() } }
+            return false
+        }
+    }
+    let .There(id) = goal else { return false }
+    let root = e.doc.root()
+    let node = numbered(root, id)
+    let around = node.parent() ?? node
+    let (up, left) = (around.path(), around.len() - 1)
+    let count = e.doc.node_count() - nodes_from(node)
+    let patches = plan_remove(outline_of(e.doc), id)?
+    e.attempt(name, patches, count)?
+    let above = if up.is_empty() { 0 } else { e.found(up)? }
+    if numbered(e.spare.root(), above).len() != left { fail mismatch(name) }
+    e.accept()
+    true
+}
+
+/// Gives a value another key, in the same place. A table gets it in every header and dotted key.
+/// `key` is one key without quotes, so `a.b` is a key with a dot in it.
+pub fn Editor.rename(mut e: Editor, name: str, key: str) -> () fails { EditError } {
+    let id = there(e.doc, name)?
+    let root = e.doc.root()
+    let node = numbered(root, id)
+    if node.key_bytes().is_none() { fail EditError { kind: .NoKey, key: name.clone() } }
+    if node.key_is(key) { return () }
+    let around = node.parent() ?? node
+    if around.get(key).is_some() { fail EditError { kind: .KeyTaken, key: name_below(around, key) } }
+    let count = e.doc.node_count()
+    let patches = plan_rename(outline_of(e.doc), id, key)
+    e.attempt(name, patches, count)?
+    if !numbered(e.spare.root(), id).key_is(key) { fail mismatch(name) }
+    e.accept()
+}
+
+/// The comment behind a value, a header, or the comma after an element, without `#` and the blanks
+/// around it. Nothing when there is no comment or no such value.
+pub fn Editor.comment(e: Editor, name: str) -> Option<str> fails { EditError } {
+    let goal = goal_of(e.doc, name) catch {
+        EditError { kind, key } => {
+            if kind is .BadName { fail EditError { kind: .BadName, key: key.clone() } }
+            return .None
+        }
+    }
+    let .There(id) = goal else { return .None }
+    comment_of(e.doc, id)
+}
+
+/// Writes the comment behind a value or a header in place of the old one. An empty text takes it away.
+pub fn Editor.set_comment(mut e: Editor, name: str, text: str) -> () fails { EditError } {
+    let id = there(e.doc, name)?
+    let words: [u8] = std.bytes.trim_ascii(text)
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        if (c < 0x20 && c != '\t') || c == 0x7F { fail EditError { kind: .BadComment, key: name.clone() } }
+    }
+    let old = comment_of(e.doc, id)
+    let same = if words.is_empty() { old.is_none() } else if old is .Some(before) { std.bytes.eq(before, words) } else { false }
+    if same { return () }
+    let b = e.doc.raw()
+    let place = comment_place(b, numbered(e.doc.root(), id))
+    let .Some(span) = place else { fail EditError { kind: .NoLine, key: name.clone() } }
+    let patch = Patch { from: span.start, to: span.end, text: std.bytes.Bytes.new() }
+    if !words.is_empty() {
+        // The blanks before an old comment stay.
+        if old.is_some() { patch.from = std.bytes.find_byte(b, span.start, span.end, '#') } else { patch.text.push_byte(' ') }
+        patch.text.push_str("# ")
+        patch.text.push_bytes(words)
+    }
+    let count = e.doc.node_count()
+    e.attempt(name, [patch], count)?
+    let now = comment_of(e.spare, id)
+    let right = if words.is_empty() { now.is_none() } else if now is .Some(after) { std.bytes.eq(after, words) } else { false }
+    if !right { fail mismatch(name) }
+    e.accept()
+}
+
+/// Where a name leads.
+priv enum Goal {
+    There { id: u64 }
+    /// Below this table, but these keys are not there yet.
+    New { table: u64, keys: Vec<str> }
+}
+
+/// What an edit puts into the text.
+@derive(Copy)
+priv struct Fresh {
+    /// The value on one line, or as the caller wrote it.
+    priv text: [u8]
+    /// Nothing when the caller wrote it.
+    priv value: Option<view Value>
+    /// Parsed document of `_ = <raw>` when the caller called [[Editor.set_raw]].
+    priv raw_doc: Option<view Doc>
+}
+
+/// Bytes of the text from `from` up to `to` that become `text`.
+priv struct Patch {
+    priv from: u64
+    priv to: u64
+    priv text: std.bytes.Bytes
+}
+
+priv fn mismatch(name: str) -> EditError { EditError { kind: .Mismatch, key: name.clone() } }
+
+priv fn numbered(root: Node, id: u64) -> Node from { root } { root.node(id) ?? root }
+
+/// Full name of `key` in this table.
+priv fn name_below(table: Node, key: str) -> str {
+    let path = table.path()
+    if path.is_empty() { quote_key(key) } else { "${path}.${quote_key(key)}" }
+}
+
+priv fn goal_of(doc: Doc, name: str) -> Goal fails { EditError } {
+    let steps = steps_of(name) catch { BadName { .. } => fail EditError { kind: .BadName, key: name.clone() } }
+    let root = doc.root()
+    let id: u64 = 0
+    for i in 0..steps.len() {
+        let node = numbered(root, id)
+        match steps[i] {
+            .Key { name: key } => {
+                if !node.is_table() { fail EditError { kind: .NotATable, key: node.path() } }
+                let .Some(child) = node.get(key) else { return .New { table: id, keys: new_keys(node, steps, i)? } }
+                id = child.id()
+            }
+            .Index { index } => {
+                if !node.is_array() { fail EditError { kind: .NotAnArray, key: node.path() } }
+                let away = index.unsigned_abs()
+                let outside = if index < 0 { away > node.len() } else { away >= node.len() }
+                if outside { fail EditError { kind: .OutOfRange(node.len()), key: node.path() } }
+                if node.at(if index < 0 { node.len() - away } else { away }) is .Some(child) { id = child.id() }
+            }
+        }
+    }
+    .There(id)
+}
+
+/// The keys from step `from` on. An index among them asks for an array that is not there.
+priv fn new_keys(table: Node, steps: Vec<Step>, from: u64) -> Vec<str> fails { EditError } {
+    let keys: Vec<str> = []
+    for i in from..steps.len() {
+        match steps[i] {
+            .Key { name } => keys.push(name.clone())
+            .Index { .. } => fail EditError { kind: .Missing, key: missing_name(table, keys) }
+        }
+    }
+    keys
+}
+
+priv fn missing_name(table: Node, keys: Vec<str>) -> str {
+    let name = name_below(table, keys[0])
+    for i in 1..keys.len() { name.push(".${quote_key(keys[i])}") }
+    name
+}
+
+/// The number of a value that has to be there.
+priv fn there(doc: Doc, name: str) -> u64 fails { EditError } {
+    match goal_of(doc, name)? {
+        .There { id } => id
+        .New { table, keys } => fail EditError { kind: .Missing, key: name_below(numbered(doc.root(), table), keys[0]) }
+    }
+}
+
+/// The number of the value that has this name in the spare text.
+priv fn Editor.found(e: Editor, name: str) -> u64 fails { EditError } {
+    let root = e.spare.root()
+    let found = root.find(name) catch { Error { .. } => .None }
+    if found is .Some(node) { node.id() } else { fail mismatch(name) }
+}
+
+/// Checks the value in the spare text, which becomes the text then.
+priv fn Editor.expect(mut e: Editor, name: str, value: Value) -> () fails { EditError } {
+    let id = e.found(name)?
+    if !holds(numbered(e.spare.root(), id), value) { fail mismatch(name) }
+    e.accept()
+}
+
+priv fn Editor.accept(mut e: Editor) { std.mem.swap(mut e.doc, mut e.spare) }
+
+priv fn Editor.add_element(mut e: Editor, name: str, id: u64, index: u64, value: Value) -> () fails { EditError } {
+    let root = e.doc.root()
+    let array = numbered(root, id)
+    if !array.is_array() { fail EditError { kind: .NotAnArray, key: array.path() } }
+    if index > array.len() { fail EditError { kind: .OutOfRange(array.len()), key: array.path() } }
+    let array_path = array.path()
+    let text = std.bytes.Bytes.new()
+    push_inline(mut text, value)
+    let count = e.doc.node_count() + nodes_in(value)
+    let patches = plan_insert(outline_of(e.doc), id, index, Fresh { text: text, value: .Some(value), raw_doc: .None })?
+    e.attempt(name, patches, count)?
+    let path = "${array_path}[${index}]"
+    e.expect(path, value)?
+}
+
+/// Reads the text with `fresh` at its goal into the spare document. `nodes` is the size of `fresh`.
+priv fn Editor.put(mut e: Editor, name: str, goal: Goal, fresh: Fresh, nodes: u64) -> () fails { EditError } {
+    let count = e.doc.node_count() + nodes
+    let patches: Vec<Patch> = []
+    match goal {
+        .There { id } => {
+            count -= nodes_from(numbered(e.doc.root(), id))
+            patches = plan_replace(outline_of(e.doc), id, fresh)?
+        }
+        .New { table, keys } => {
+            count += keys.len() - 1
+            patches = plan_add(outline_of(e.doc), table, keys, fresh)
+        }
+    }
+    e.attempt(name, patches, count)?
+}
+
+/// Reads the patched text into the spare document. It must have `count` nodes then.
+priv fn Editor.attempt(mut e: Editor, name: str, move patches: Vec<Patch>, count: u64) -> () fails { EditError } {
+    // At the same place an insertion goes before what is taken away.
+    patches.sort_by { one, other => (one.from, one.to).cmp((other.from, other.to)) }
+    let b = e.doc.raw()
+    let text = std.bytes.Bytes.with_capacity(b.len())
+    let done: u64 = 0
+    for i in 0..patches.len() {
+        if patches[i].from < done { fail mismatch(name) }
+        text.push_bytes(b[done..patches[i].from])
+        text.push_bytes(patches[i].text)
+        done = patches[i].to
+    }
+    text.push_bytes(b[done..b.len()])
+    e.spare.parse_into(text, e.options) catch {
+        Error { kind, .. } => fail EditError { kind: .Refused(kind.clone()), key: name.clone() }
+    }
+    if e.spare.node_count() != count { fail mismatch(name) }
+}
+
+/// Finds the single value in `toml` and returns its span and parsed helper document.
+priv fn value_in(toml: [u8], options: Options) -> (Span, Doc) fails { Error } {
+    let before = after_white(toml, 0)
+    let stop = std.num.max(before, white_start(toml, toml.len()))
+    for i in 0..before {
+        if toml[i] == '\r' && !is_crlf(toml, i) { fail value_error_at(toml, i, .ControlCharacter) }
+    }
+    for i in stop..toml.len() {
+        if toml[i] == '\r' && !is_crlf(toml, i) { fail value_error_at(toml, i, .ControlCharacter) }
+    }
+    let text = std.bytes.Bytes.with_capacity(stop - before + 4)
+    text.push_str("_ = ")
+    text.push_bytes(toml[before..stop])
+    let limits = options
+    limits.max_input_bytes = std.num.min(options.max_input_bytes, LARGEST_TEXT).saturating_add(4)
+    let doc = parse(text, limits) catch {
+        Error { kind, offset, .. } => fail value_error(toml, before, kind, offset)
+    }
+    let .Some(value) = doc.root().at(0) else { fail value_error(toml, before, .Expected(.Value), 4) }
+    let end = value.span().end
+    if end < text.len() { fail value_error(toml, before, .Expected(.EndOfLine), after_white(text, end)) }
+    (Span { start: before, end: stop }, move doc)
+}
+
+priv fn value_error_at(toml: [u8], at: u64, move kind: ErrorKind) -> Error {
+    let place = place_at(toml, at)
+    Error { kind: move kind, key: "", line: place.line, column: place.column, offset: at }
+}
+
+/// An error at `offset` of the text that was read, told as a place in the text that was given.
+priv fn value_error(toml: [u8], before: u64, kind: ErrorKind, offset: u64) -> Error {
+    let at = std.num.min(before + std.num.max(offset, 4) - 4, toml.len())
+    value_error_at(toml, at, kind.clone())
+}
+
+@derive(Copy)
+priv struct HoldPair {
+    priv node: Node
+    priv value: view Value
+}
+
+priv fn holds_scalar(node: Node, value: Value) -> bool {
+    match value {
+        .Str { value: text } => if node.as_str_bytes() is .Some(bytes) { std.bytes.eq(bytes, text) } else { false }
+        .Int { value: number } => node.as_i64() == .Some(number)
+        .Float { value: number } => {
+            if !node.is_float() { return false }
+            let there = node.as_f64() ?? 0.0
+            let same_sign = std.f64.to_bits(there) >> 63 == std.f64.to_bits(number) >> 63
+            if number.is_nan() { there.is_nan() && same_sign } else { there == number && same_sign }
+        }
+        .Bool { value: yes } => node.as_bool() == .Some(yes)
+        .DateTime { value: moment } => node.as_datetime() == .Some(moment)
+        .Array { .. } | .Table { .. } => false
+    }
+}
+
+/// Whether the node is this value: the kind, all bits of a float and the order of keys count.
+priv fn holds(node: Node, value: Value) -> bool {
+    if !(value is .Array { .. } | .Table { .. }) { return holds_scalar(node, value) }
+    let stack: Vec<HoldPair> = [HoldPair { node: node, value: value }]
+    while stack.try_pop() is .Some(pair) {
+        match pair.value {
+            .Array { items } => {
+                if !pair.node.is_array() || pair.node.len() != items.len() { return false }
+                for i in 0..items.len() {
+                    let .Some(child) = pair.node.at(i) else { return false }
+                    stack.push(HoldPair { node: child, value: items[i] })
+                }
+            }
+            .Table { table } => {
+                if !pair.node.is_table() || pair.node.len() != table.len() { return false }
+                for i in 0..table.len() {
+                    let .Some(child) = pair.node.at(i) else { return false }
+                    if !child.key_is(table.entries[i].key) { return false }
+                    stack.push(HoldPair { node: child, value: table.entries[i].value })
+                }
+            }
+            .Str { .. } | .Int { .. } | .Float { .. } | .Bool { .. } | .DateTime { .. } => {
+                if !holds_scalar(pair.node, pair.value) { return false }
+            }
+        }
+    }
+    true
+}
+
+@derive(Copy)
+priv struct ValueRef {
+    priv value: view Value
+}
+
+/// How many nodes the reader makes of a value.
+priv fn nodes_in(value: Value) -> u64 {
+    if !(value is .Array { .. } | .Table { .. }) { return 1 }
+    let count: u64 = 0
+    let stack: Vec<ValueRef> = [ValueRef { value: value }]
+    while stack.try_pop() is .Some(cur) {
+        count += 1
+        match cur.value {
+            .Array { items } => for i in 0..items.len() { stack.push(ValueRef { value: items[i] }) }
+            .Table { table } => for i in 0..table.len() { stack.push(ValueRef { value: table.entries[i].value }) }
+            .Str { .. } | .Int { .. } | .Float { .. } | .Bool { .. } | .DateTime { .. } => ()
+        }
+    }
+    count
+}
+
+/// How many nodes there are from this one down.
+priv fn nodes_from(node: Node) -> u64 {
+    let count: u64 = 0
+    let stack: Vec<u64> = [node.id()]
+    while stack.try_pop() is .Some(id) {
+        count += 1
+        let cur = numbered(node, id)
+        for i in 0..cur.len() { if cur.at(i) is .Some(child) { stack.push(child.id()) } }
+    }
+    count
+}
+
+/// Where the value or header ends that a comment can stand behind.
+priv fn comment_seat(node: Node) -> Option<u64> {
+    match node.style() {
+        .Dotted | .Implicit => .None
+        .Header => if node.is_table() && node.id() > 0 { .Some(node.span().end) } else { .None }
+        .Plain | .Basic | .Literal | .MultilineBasic | .MultilineLiteral | .Hex | .Octal | .Binary | .Inline =>
+            .Some(node.span().end)
+    }
+}
+
+priv fn comment_of(doc: Doc, id: u64) -> Option<str> {
+    let end = comment_seat(numbered(doc.root(), id))?
+    let span = comment_behind(doc.raw(), end)?
+    .Some(text_of(std.bytes.trim_ascii(doc.raw()[span.start + 1..span.end])))
+}
+
+/// What a comment behind the node takes the place of: the old one, or the blanks at the end of the line.
+/// Nothing when something else follows there.
+priv fn comment_place(b: [u8], node: Node) -> Option<Span> {
+    let from = comment_seat(node)?
+    let at = after_blanks(b, from)
+    if at < b.len() && b[at] == ',' {
+        from = at + 1
+        at = after_blanks(b, from)
+    }
+    if at < b.len() && b[at] == '#' { return .Some(Span { start: from, end: line_stop(b, at) }) }
+    if at < b.len() && b[at] != '\n' && b[at] != '\r' { return .None }
+    .Some(Span { start: from, end: at })
+}

@@ -1,0 +1,222 @@
+namespace bloodytoml
+
+/// One value of every kind, in every way it can be written.
+priv const EVERY_KIND: str = "basic = \"a\\tb\"\nliteral = 'x\\t'\nlong = \"\"\"\nq\"\"\"\nlong_literal = '''\nw'''\nint = -7\nhex = 0xff\noctal = 0o17\nbinary = 0b11\nfloat = 1.5\nyes = true\nno = false\nday = 2024-02-29\nlist = [1, 2]\ninline = { p = 1 }\ndots.q = 1\n[head]\nr = 1\n[[many]]\n[up.down]\n"
+
+priv fn child(root: Node, name: str) -> Node from { root } fails { std.NotFound } {
+    let .Some(node) = root.get(name) else { fail std.NotFound {} }
+    node
+}
+
+priv fn shown<T: Show>(value: Option<T>) -> str { if value is .Some(v) { "$v" } else { "-" } }
+
+/// All that is known about a node, in one line.
+priv fn facts(n: Node) -> str {
+    let bytes: Option<str> = if n.as_str_bytes() is .Some(b) { .Some(text_of(b)) } else { .None }
+    let same = bytes == n.as_str()
+    "${n.kind()} ${n.style()} ${text_of(n.raw())} str=${shown(n.as_str())} $same bool=${shown(n.as_bool())} i64=${shown(n.as_i64())} u64=${shown(n.as_u64())} f64=${shown(n.as_f64())} time=${shown(n.as_datetime())} len=${n.len()}"
+}
+
+test "every kind of value answers for itself and for nothing else" {
+    let doc = parse(EVERY_KIND)?
+    let root = doc.root()
+    assert facts(child(root, "basic")?) == "Kind.Str Style.Basic \"a\\tb\" str=a\tb true bool=- i64=- u64=- f64=- time=- len=0"
+    assert facts(child(root, "literal")?) == "Kind.Str Style.Literal 'x\\t' str=x\\t true bool=- i64=- u64=- f64=- time=- len=0"
+    assert facts(child(root, "long")?) == "Kind.Str Style.MultilineBasic \"\"\"\nq\"\"\" str=q true bool=- i64=- u64=- f64=- time=- len=0"
+    assert facts(child(root, "long_literal")?) == "Kind.Str Style.MultilineLiteral '''\nw''' str=w true bool=- i64=- u64=- f64=- time=- len=0"
+    assert facts(child(root, "int")?) == "Kind.Int Style.Plain -7 str=- true bool=- i64=-7 u64=- f64=-7.0 time=- len=0"
+    assert facts(child(root, "hex")?) == "Kind.Int Style.Hex 0xff str=- true bool=- i64=255 u64=255 f64=255.0 time=- len=0"
+    assert facts(child(root, "octal")?) == "Kind.Int Style.Octal 0o17 str=- true bool=- i64=15 u64=15 f64=15.0 time=- len=0"
+    assert facts(child(root, "binary")?) == "Kind.Int Style.Binary 0b11 str=- true bool=- i64=3 u64=3 f64=3.0 time=- len=0"
+    assert facts(child(root, "float")?) == "Kind.Float Style.Plain 1.5 str=- true bool=- i64=- u64=- f64=1.5 time=- len=0"
+    assert facts(child(root, "yes")?) == "Kind.Bool Style.Plain true str=- true bool=true i64=- u64=- f64=- time=- len=0"
+    assert facts(child(root, "no")?) == "Kind.Bool Style.Plain false str=- true bool=false i64=- u64=- f64=- time=- len=0"
+    assert facts(child(root, "day")?) == "Kind.DateTime Style.Plain 2024-02-29 str=- true bool=- i64=- u64=- f64=- time=2024-02-29 len=0"
+    assert facts(child(root, "list")?) == "Kind.Array Style.Inline [1, 2] str=- true bool=- i64=- u64=- f64=- time=- len=2"
+    assert facts(child(root, "inline")?) == "Kind.Table Style.Inline { p = 1 } str=- true bool=- i64=- u64=- f64=- time=- len=1"
+    assert facts(child(root, "dots")?) == "Kind.Table Style.Dotted dots str=- true bool=- i64=- u64=- f64=- time=- len=1"
+    assert facts(child(root, "head")?) == "Kind.Table Style.Header [head] str=- true bool=- i64=- u64=- f64=- time=- len=1"
+    assert facts(child(root, "many")?) == "Kind.Array Style.Header [[many]] str=- true bool=- i64=- u64=- f64=- time=- len=1"
+    assert facts(child(root, "up")?) == "Kind.Table Style.Implicit up str=- true bool=- i64=- u64=- f64=- time=- len=1"
+}
+
+test "is_ names exactly one kind" {
+    let doc = parse(EVERY_KIND)?
+    let root = doc.root()
+    for id in 0..doc.node_count() {
+        let .Some(n) = root.node(id) else { fail std.NotFound {} }
+        let told = [n.is_str(), n.is_int(), n.is_float(), n.is_bool(), n.is_datetime(), n.is_array(), n.is_table()]
+        let kinds: [Kind; 7] = [.Str, .Int, .Float, .Bool, .DateTime, .Array, .Table]
+        for i in 0..7 { assert told[i] == (n.kind() == kinds[i]) }
+    }
+}
+
+test "an integer is a float only when nothing is lost" {
+    let doc = parse("a = [9007199254740992, 9007199254740993, -9007199254740992, -9007199254740993]")?
+    let list = child(doc.root(), "a")?
+    let got: Vec<bool> = []
+    for i in 0..list.len() { if list.at(i) is .Some(n) { got.push(n.as_f64().is_some()) } }
+    assert got == [true, false, true, false]
+}
+
+test "the largest and smallest integers" {
+    let doc = parse("a = 9223372036854775807\nb = -9223372036854775808\nc = 0x7fffffffffffffff")?
+    let root = doc.root()
+    assert child(root, "a")?.as_i64() == .Some(std.i64.MAX)
+    assert child(root, "b")?.as_i64() == .Some(std.i64.MIN)
+    assert child(root, "b")?.as_u64() == .None
+    assert child(root, "c")?.as_u64() == .Some(9_223_372_036_854_775_807)
+}
+
+/// Where the key and the value stand, cut out of the text.
+priv fn places(text: str, name: str) -> (str, str) fails { Error, std.NotFound } {
+    let doc = parse(text)?
+    let root = doc.root()
+    let .Some(n) = root.find(name)? else { fail std.NotFound {} }
+    let span = n.span()
+    let bytes: [u8] = text
+    assert std.bytes.eq(n.raw(), bytes[span.start..span.end])
+    let .Some(key) = n.key_span() else { return ("-", text_of(n.raw())) }
+    (text_of(bytes[key.start..key.end]), text_of(n.raw()))
+}
+
+test "spans cover the key with its quotes and the value with its brackets" {
+    assert places(" a  =  \"x\" # y", "a")? == ("a", "\"x\"")
+    assert places("\"a b\" = 'x'", "'a b'")? == ("\"a b\"", "'x'")
+    assert places("'a\"b' = +1_000", "'a\"b'")? == ("'a\"b'", "+1_000")
+    assert places("\"\\u00e9\\n\" = 1e3", "\"é\\n\"")? == ("\"\\u00e9\\n\"", "1e3")
+    assert places("\"\" = {} ", "\"\"")? == ("\"\"", "{}")
+    assert places("a . 'b' . c = [ 1, # ]\n 2 ]\n", "a.b")? == ("'b'", "'b'")
+    assert places("a . 'b' . c = [ 1, # ]\n 2 ]\n", "a.b.c")? == ("c", "[ 1, # ]\n 2 ]")
+    assert places("a = [ 1, # ]\n 2 ]\n", "a[1]")? == ("-", "2")
+    assert places("[ a . 'b' ]", "a.b")? == ("'b'", "[ a . 'b' ]")
+    assert places("[ a . 'b' ]", "a")? == ("a", "a")
+    assert places("[a.b]\n[ a ] # x", "a")? == ("a", "[ a ]")
+    assert places("[[ a ]] # x\n[[a]]", "a")? == ("a", "[[ a ]]")
+    assert places("[[ a ]] # x\n[[a]]", "a[1]")? == ("-", "[[a]]")
+    assert places("d = 1979-05-27 07:32:00.5-07:00 # x", "d")? == ("d", "1979-05-27 07:32:00.5-07:00")
+    assert places("d = 1979-05-27 # 07:32", "d")? == ("d", "1979-05-27")
+    assert places("s = '''\na''''' #", "s")? == ("s", "'''\na'''''")
+}
+
+test "the root has no key, no parent and no place among others" {
+    let doc = parse("a = 1")?
+    let root = doc.root()
+    assert root.id() == 0
+    assert root.key().is_none() && root.key_bytes().is_none() && root.key_span().is_none()
+    assert root.parent().is_none() && root.index().is_none() && root.next_sibling().is_none()
+    assert root.path() == ""
+    assert !root.key_is("")
+    assert root.span() == Span { start: 0, end: 0 }
+    assert root.node(1).is_some() && root.node(2).is_none()
+}
+
+test "a place counts lines and characters, not bytes" {
+    let doc = parse("\"é☃\" = 1\r\n# 😀\n[t]\n\"é\" = [\n '😀', 2]\n")?
+    let root = doc.root()
+    assert child(root, "é☃")?.place() == Place { line: 1, column: 8 }
+    let .Some(list) = root.find("t.\"é\"")? else { fail std.NotFound {} }
+    assert list.place() == Place { line: 4, column: 7 }
+    let .Some(two) = list.at(1) else { fail std.NotFound {} }
+    assert two.place() == Place { line: 5, column: 7 }
+    assert child(root, "t")?.place() == Place { line: 3, column: 1 }
+}
+
+test "place_at answers for every offset, also behind the end" {
+    let text = "é\r\n\n☃x"
+    let want: Vec<(u64, u64)> = [(1, 1), (1, 2), (1, 2), (1, 3), (2, 1), (3, 1), (3, 2), (3, 2), (3, 2), (3, 3), (3, 3)]
+    for offset in 0..want.len() {
+        let place = place_at(text, offset)
+        assert (place.line, place.column) == want[offset]
+    }
+}
+
+/// Checks that all ways to walk from a node to its children and back agree.
+priv fn assert_walks_agree(root: Node) needs { std.test.Asserts } {
+    let seen: u64 = 1
+    for id in 0..root.store.nodes.len() {
+        let .Some(n) = root.node(id) else { return std.test.fail_msg("no node ${id}") }
+        assert n.id() == id
+        assert n.at(n.len()).is_none()
+        let next = n.at()
+        for i in 0..n.len() {
+            let .Some(kid) = n.at(i) else { return std.test.fail_msg("no child ${i}") }
+            assert (if next is .Some(same) { same.id() == kid.id() } else { false })
+            next = kid.next_sibling()
+            assert kid.index() == .Some(i)
+            assert (if kid.parent() is .Some(up) { up.id() == id } else { false })
+            assert kid.id() > id
+            if i > 0 && n.at(i - 1) is .Some(before) { assert before.id() < kid.id() }
+            if n.is_table() {
+                let key = kid.key() ?? "?"
+                assert kid.key_is(key)
+                assert !kid.key_is("${key}x")
+                assert (if n.get(key) is .Some(same) { same.id() == kid.id() } else { false })
+                assert n.get("${key}x").is_none()
+            } else {
+                assert kid.key().is_none()
+            }
+            seen += 1
+        }
+        assert next.is_none()
+    }
+    assert seen == root.store.nodes.len()
+}
+
+test "children, siblings, places and keys agree" {
+    for text in ["", "a = 1", "a = []\nb = {}", EVERY_KIND] { assert_walks_agree(parse(text)?.root()) }
+    // The children of `a`, `a.b` and the root do not lie side by side.
+    let mixed = parse("[a.b]\nx = [1, [2, 3], {y = 1, z = [4]}, 5]\n[c]\n[a.d]\n[a]\ne.f = 1\ng = 2\ne.h = 3\n[[k]]\nl = 1\n[[k]]\n[k.m]\n[[k.n]]\n[[k.n]]\no = 1\n[[k]]")?
+    assert_walks_agree(mixed.root())
+}
+
+test "tables of every size, side by side and mixed with others" {
+    let doc = Doc.new()
+    for size in [1u64, 7, 8, 9, 10, 15, 16, 17, 31, 32, 33, 64, 65, 1_000, 1_500] {
+        let plain = ""
+        let mixed = ""
+        for i in 0..size {
+            plain.push("key${i} = ${i}\n")
+            mixed.push("[t.key${i}]\nx = ${i}\n")
+        }
+        doc.parse_into(plain)?
+        assert doc.root().len() == size
+        assert_walks_agree(doc.root())
+        doc.parse_into(mixed)?
+        assert child(doc.root(), "t")?.len() == size
+        assert_walks_agree(doc.root())
+    }
+}
+
+test "a key with escapes is found by its text in small and large tables" {
+    for size in [3u64, 40] {
+        let text = "\"\\u0061\\t\" = 0\n\"\" = 1\n"
+        for i in 0..size { text.push("\"\\x6b${i}\" = ${i}\n") }
+        let doc = parse(text)?
+        let root = doc.root()
+        assert child(root, "a\t")?.as_i64() == .Some(0)
+        assert child(root, "")?.as_i64() == .Some(1)
+        assert child(root, "k2")?.as_i64() == .Some(2)
+        assert child(root, "k2")?.key() == .Some("k2")
+        assert_walks_agree(root)
+    }
+}
+
+test "a key of any length is found, and its neighbours are not" {
+    for length in [1u64, 2, 3, 4, 5, 7, 8, 9, 15, 16, 17, 31, 32, 33, 63, 64, 65, 254, 255, 256, 257, 1_000, 70_000] {
+        let key = std.text.repeat("k", length)
+        for filler in [0u64, 20] {
+            let text = "${key} = 1\n\"${key}\\u0041\" = 2\n${key}B = 3\n"
+            for i in 0..filler { text.push("f${i} = 0\n") }
+            let doc = parse(text)?
+            let root = doc.root()
+            assert child(root, key)?.as_i64() == .Some(1)
+            assert child(root, "${key}A")?.as_i64() == .Some(2)
+            assert child(root, "${key}B")?.as_i64() == .Some(3)
+            assert root.get("${key}C").is_none()
+            let .Some(second) = root.at(1) else { fail std.NotFound {} }
+            assert second.key() == .Some("${key}A")
+            assert second.key_span() == .Some(Span { start: length + 5, end: 2 * length + 13 })
+        }
+    }
+}

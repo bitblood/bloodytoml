@@ -1,0 +1,274 @@
+/// Strings, keys and comments: what they hold, and the many ways to write them.
+///
+/// A character is a number here, because a writer looks at one after the other.
+namespace bloodytoml_rules
+
+priv const TAB: u32 = 9
+priv const LF: u32 = 10
+priv const CR: u32 = 13
+priv const SPACE: u32 = 32
+priv const QUOTE: u32 = 34
+priv const APOSTROPHE: u32 = 39
+priv const BACKSLASH: u32 = 92
+
+/// Every control character with an escape of its own, and some without.
+priv const CONTROLS: [u32; 12] = [0, 1, 8, 9, 10, 11, 12, 13, 27, 31, 127, 7]
+
+/// First and last characters of every length in UTF-8, and some that look like blanks or nothing.
+priv const WIDE: [u32; 18] = [
+    0x80, 0x85, 0xA0, 0xE9, 0xFF, 0x301, 0x7FF, 0x800, 0x2028, 0xD7FF, 0xE000, 0xFEFF, 0xFFFD,
+    0xFFFF, 0x1_0000, 0x1_F600, 0xF_FFFF, 0x10_FFFF,
+]
+
+/// What means something outside of strings: `#[]{}=,.:`
+priv const PUNCTUATION: [u32; 9] = [35, 91, 93, 123, 125, 61, 44, 46, 58]
+
+priv const QUOTES: [u32; 3] = [QUOTE, APOSTROPHE, BACKSLASH]
+
+priv const BREAKS: [u32; 4] = [LF, CR, TAB, SPACE]
+
+/// Draws characters, often the ones a reader has to look at twice.
+priv fn draw_chars(mut t: std.Tape) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for _ in 0..t.pick(5) {
+        match t.pick(10) {
+            0 => push_run(mut t, mut out)
+            1 | 2 => push_some(mut t, mut out, QUOTES)
+            3 => push_some(mut t, mut out, BREAKS)
+            4 => push_some(mut t, mut out, CONTROLS)
+            5 | 6 => push_some(mut t, mut out, WIDE)
+            7 => push_some(mut t, mut out, PUNCTUATION)
+            _ => for _ in 0..1 + t.pick(6) { out.push(97 + t.pick(26).to_u32()) }
+        }
+    }
+    out
+}
+
+/// Plain characters, so that what follows them stands on the edge of a word a fast reader takes.
+priv fn push_run(mut t: std.Tape, mut out: Vec<u32>) {
+    let widths: [u64; 4] = [8, 16, 32, 64]
+    let count = widths[t.pick(4)] - 3 + t.pick(6)
+    for _ in 0..count { out.push(120) }
+}
+
+/// A few of `choice`, sometimes the same one again and again.
+priv fn push_some(mut t: std.Tape, mut out: Vec<u32>, choice: [u32]) {
+    let again = t.bool()
+    let c = choice[t.pick(choice.len())]
+    for _ in 0..1 + t.pick(4) {
+        if !again { c = choice[t.pick(choice.len())] }
+        // Once `"\r"` alone, once with its line feed.
+        out.push(c)
+        if c == CR && t.bool() { out.push(LF) }
+    }
+}
+
+priv fn text_from(chars: Vec<u32>) -> str {
+    let out = ""
+    for c in chars { out.push_scalar(c) }
+    out
+}
+
+/// Something written, and whether TOML 1.0 does not know this way.
+priv struct Written {
+    priv text: str
+    priv newer: bool = false
+}
+
+/// Writes a string in one of the ways `spec` allows.
+priv fn spell_text(mut t: std.Tape, chars: Vec<u32>, spec: bloodytoml.Spec) -> Spelled {
+    let held: Held = .Text(text_from(chars))
+    let kind = t.pick(4)
+    if kind == 0 && fits_literal(chars, false) {
+        return Spelled { held: held, style: .Literal, written: "'${text_from(chars)}'" }
+    }
+    if kind == 1 && fits_literal(chars, true) {
+        let body = text_from(chars)
+        return Spelled {
+            held: held,
+            style: .MultilineLiteral,
+            written: "'''${first_break(mut t, body)}${body}'''",
+        }
+    }
+    let long = t.bool()
+    let body = basic_body(mut t, chars, spec, long)
+    let style: bloodytoml.Style = if long { .MultilineBasic } else { .Basic }
+    let written = if long { "\"\"\"${first_break(mut t, body.text)}${body.text}\"\"\"" } else { "\"${body.text}\"" }
+    Spelled { held: held, style: style, written: written, newer: body.newer }
+}
+
+/// A line break right after the opening quotes does not count, so a text that starts with one needs
+/// another in front of it.
+priv fn first_break(mut t: std.Tape, body: str) -> str {
+    let needed = body.starts_with("\n") || body.starts_with("\r")
+    if needed || t.pick(3) == 0 { line_break(mut t) } else { "" }
+}
+
+priv fn line_break(mut t: std.Tape) -> str { if t.pick(3) == 0 { "\r\n" } else { "\n" } }
+
+/// Whether `'...'` or, over several lines, `'''...'''` can hold these characters.
+priv fn fits_literal(chars: Vec<u32>, long: bool) -> bool {
+    let quotes: u64 = 0
+    for i in 0..chars.len() {
+        let c = chars[i]
+        quotes = if c == APOSTROPHE { quotes + 1 } else { 0 }
+        if quotes > if long { 2 } else { 0 } { return false }
+        let breaks = c == LF || (c == CR && i + 1 < chars.len() && chars[i + 1] == LF)
+        if needs_escape(c) && !(long && breaks) { return false }
+    }
+    true
+}
+
+/// Control characters other than the tab.
+priv fn needs_escape(c: u32) -> bool { (c < SPACE && c != TAB) || c == 127 }
+
+/// What stands between the quotes of `"..."` or, over several lines, of `"""..."""`.
+priv fn basic_body(mut t: std.Tape, chars: Vec<u32>, spec: bloodytoml.Spec, long: bool) -> Written {
+    let out = Written { text: "" }
+    // Escapes where none is needed: never, for some characters or for all.
+    let spare: [u64; 5] = [0, 0, 0, 6, 1]
+    let often = spare[t.pick(5)]
+    // A backslash at the end of a line hides the break and all white space up to the next character.
+    let folds = long && t.pick(3) == 0
+    let folded = false
+    let quotes: u64 = 0
+    let i: u64 = 0
+    while i < chars.len() {
+        let c = chars[i]
+        if folds && t.pick(6) == 0 {
+            push_fold(mut t, mut out.text)
+            folded = true
+            quotes = 0
+        }
+        let pair = long && c == CR && i + 1 < chars.len() && chars[i + 1] == LF
+        let white = c == SPACE || c == TAB || c == LF || c == CR
+        let must = c == BACKSLASH || (c == QUOTE && (!long || quotes == 2)) || (folded && white)
+            || (needs_escape(c) && !pair && !(long && c == LF))
+        folded = false
+        if must || (often > 0 && t.pick(often) == 0) {
+            if push_escape(mut t, mut out.text, c, spec) { out.newer = true }
+            quotes = 0
+        } else if pair {
+            out.text.push("\r\n")
+            quotes = 0
+            i += 1
+        } else {
+            out.text.push_scalar(c)
+            quotes = if c == QUOTE { quotes + 1 } else { 0 }
+        }
+        i += 1
+    }
+    if folds && t.bool() { push_fold(mut t, mut out.text) }
+    out
+}
+
+priv fn push_fold(mut t: std.Tape, mut out: str) {
+    out.push("\\${blanks(mut t)}${line_break(mut t)}")
+    for _ in 0..t.pick(4) { out.push(if t.bool() { blanks(mut t) } else { line_break(mut t) }) }
+}
+
+/// Up to three blanks or tabs.
+priv fn blanks(mut t: std.Tape) -> str {
+    let some: [str; 8] = ["", "", "", " ", " ", "\t", "  ", " \t "]
+    some[t.pick(8)].clone()
+}
+
+/// Writes one character as an escape. Answers whether that needs TOML 1.1.
+priv fn push_escape(mut t: std.Tape, mut out: str, c: u32, spec: bloodytoml.Spec) -> bool {
+    let new = spec == .V1_1 && t.bool()
+    if new && c == 27 {
+        out.push("\\e")
+        return true
+    }
+    let short = match c {
+        8 => "b"
+        9 => "t"
+        10 => "n"
+        12 => "f"
+        13 => "r"
+        34 => "\""
+        92 => "\\"
+        _ => ""
+    }
+    if !short.is_empty() && t.pick(4) > 0 {
+        out.push("\\${short}")
+        return false
+    }
+    if new && c < 0x100 {
+        out.push("\\x${hex(mut t, c, 2)}")
+        return true
+    }
+    if c < 0x1_0000 && t.pick(4) > 0 {
+        out.push("\\u${hex(mut t, c, 4)}")
+    } else {
+        out.push("\\U${hex(mut t, c, 8)}")
+    }
+    false
+}
+
+/// Large and small digits in any mix.
+priv fn hex(mut t: std.Tape, value: u32, width: u64) -> str {
+    let names: [str; 2] = ["0123456789abcdef", "0123456789ABCDEF"]
+    let out = ""
+    let rest = value.to_u64()
+    for _ in 0..width {
+        let digit = rest % 16
+        out = "${names[t.pick(2)][digit..digit + 1]}${out}"
+        rest = rest / 16
+    }
+    out
+}
+
+/// Names that look like something else, or like each other.
+priv const NAMES: [str; 28] = [
+    "a", "b", "c", "d", "name", "server-1", "_", "-", "", " ", "1", "01", "1.5", "0x1F", "true",
+    "inf", "-nan", "1979-05-27", "a.b", "\u{E9}", "e\u{301}", "\"", "'", "#", "[a]", "a = 1", "\n",
+    "\u{0}",
+]
+
+priv fn draw_name(mut t: std.Tape) -> str {
+    match t.pick(6) {
+        0 => text_from(draw_chars(mut t))
+        1 | 2 => {
+            let out = ""
+            let letters = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_"
+            for _ in 0..1 + t.pick(if t.pick(6) == 0 { 40 } else { 8 }) {
+                let i = t.pick(64)
+                out.push(letters[i..i + 1])
+            }
+            out
+        }
+        _ => NAMES[t.pick(NAMES.len())].clone()
+    }
+}
+
+/// Writes one part of a key: bare, `"basic"` or `'literal'`.
+priv fn spell_key(mut t: std.Tape, name: str, spec: bloodytoml.Spec) -> Written {
+    let bare = !name.is_empty()
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        let plain = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_'
+        if !plain { bare = false }
+    }
+    if bare && t.pick(4) > 0 { return Written { text: name.clone() } }
+    let chars: Vec<u32> = []
+    for c in name.chars() {
+        let number: u32 = c
+        chars.push(number)
+    }
+    if t.bool() && fits_literal(chars, false) { return Written { text: "'${name}'" } }
+    let body = basic_body(mut t, chars, spec, false)
+    Written { text: "\"${body.text}\"", newer: body.newer }
+}
+
+/// A comment with its `#` and without its line break.
+priv fn draw_comment(mut t: std.Tape) -> str {
+    let out = "#"
+    match t.pick(4) {
+        0 => ()
+        1 => out.push(" a = 1 # [b] \"\"\" '''")
+        2 => out.push(" plain words")
+        _ => for c in draw_chars(mut t) { if !needs_escape(c) { out.push_scalar(c) } }
+    }
+    out
+}

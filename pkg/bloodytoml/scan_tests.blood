@@ -1,0 +1,39 @@
+namespace bloodytoml
+
+/// Letters, digits, `_` and `-`, as the grammar lists them for a key without quotes.
+priv const BARE_BYTES: str = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-"
+
+/// Whether `c` ends a run of plain text: quotes, a backslash, U+0000 to U+0008, U+000A to U+001F, U+007F.
+priv fn stops_text(c: u8) -> bool {
+    c == '"' || c == '\'' || c == '\\' || c <= 8 || (c >= 10 && c <= 31) || c == 127
+}
+
+test "every byte is marked as the grammar says, wherever it stands in a block" {
+    for before in 0..66u64 {
+        let b: Vec<u8> = Vec.filled(before, 'a')
+        for c in 0..256u64 { b.push(c.to_u8()) }
+        let marks = Marks { key_ends: [], text_stops: [] }
+        mark_text(mut marks, b)
+        let s = source_of(marks, b)
+        for i in 0..b.len() {
+            let is_bare = std.bytes.find_byte(BARE_BYTES, 0, BARE_BYTES.len(), b[i]) < BARE_BYTES.len()
+            assert (next_mark(s.key_ends, i) == i) == !is_bare
+            assert (next_mark(s.text_stops, i) == i) == stops_text(b[i])
+        }
+    }
+}
+
+test "a search ends at the end of the text, also in memory that was used before" {
+    let marks = Marks { key_ends: [], text_stops: [] }
+    let quotes: Vec<u8> = Vec.filled(300, '"')
+    for len in 0..200u64 {
+        mark_text(mut marks, quotes)
+        let b: Vec<u8> = Vec.filled(len, 'a')
+        mark_text(mut marks, b)
+        let s = source_of(marks, b)
+        for at in 0..len + 1 {
+            assert next_mark(s.key_ends, at) == len
+            assert next_mark(s.text_stops, at) == len
+        }
+    }
+}

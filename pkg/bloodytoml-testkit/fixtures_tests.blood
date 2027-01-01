@@ -1,0 +1,50 @@
+namespace bloodytoml_testkit
+
+test "standard fixtures parse cleanly under TOML 1.0 and 1.1" {
+    let h10 = harness_v1_0()
+    let h11 = harness_v1_1()
+
+    let d1 = h10.assert_parses(server_config())
+    assert d1.root().need_str("server.host")? == "127.0.0.1"
+    assert d1.root().need_array("routes")?.len() == 2
+
+    let d2 = h10.assert_parses(commented_document())
+    assert d2.root().need_u64("app.limits.max_bytes")? == 65536
+
+    let d3 = h10.assert_parses(all_scalar_types())
+    assert d3.root().need_i64("integer")? == -42
+    assert d3.root().need_bool("flag")?
+    assert d3.root().need_datetime("local_date")?.date().is_some()
+
+    let d4 = h11.assert_parses(server_config())
+    assert d1.to_table() == d4.to_table()
+}
+
+test "v1_1_only_samples pass under 1.1 and fail with NeedsNewerSpec under 1.0" {
+    let h10 = harness_v1_0()
+    let h11 = harness_v1_1()
+    let samples = v1_1_only_samples()
+    assert samples.len() >= 5
+    for i in 0..samples.len() {
+        let (_, text) = samples[i]
+        let _ = h11.assert_parses(text)
+        let _ = h10.assert_parse_error(text, .NeedsNewerSpec)
+    }
+}
+
+test "malformed_cases fail with expected ErrorKind" {
+    let h = harness_v1_1()
+    let cases = malformed_cases()
+    assert cases.len() >= 8
+    for i in 0..cases.len() {
+        let (_, text, expected) = cases[i]
+        let _ = h.assert_parse_error(text, expected)
+    }
+}
+
+test "table_builder_sample emits valid TOML 1.0 and round-trips" {
+    let t = table_builder_sample()
+    let out = harness_v1_0().emit(t)
+    let doc = harness_v1_0().assert_parses(out)
+    assert doc.to_table() == t
+}

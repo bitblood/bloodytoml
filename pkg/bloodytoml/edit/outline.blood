@@ -1,0 +1,317 @@
+/// Where things stand in a text that was read. [[Editor]] and [[format]] work with this.
+///
+/// The reader checked the whole text. So between two values there are only blanks, line breaks,
+/// commas and comments, and it is enough to look for single bytes there.
+namespace bloodytoml
+
+/// A header, a pair or an element of an array, from its first byte to its last.
+@derive(Copy)
+priv struct Item {
+    /// The table a header opens, otherwise the value.
+    priv id: u64
+    priv header: bool
+    priv start: u64
+    priv end: u64
+}
+
+/// A text with everything in it that has a line of its own: headers, and pairs outside of brackets.
+priv struct Outline {
+    priv b: [u8]
+    priv root: Node
+    priv items: Vec<Item>
+    /// The kind of line breaks a new line gets.
+    priv newline: str
+}
+
+priv fn outline_of(doc: Doc) -> Outline from { doc } {
+    let b = doc.raw()
+    let root = doc.root()
+    let items: Vec<Item> = []
+    let value_end: u64 = 0
+    for id in 1..doc.node_count() {
+        let .Some(node) = root.node(id) else { continue }
+        let span = node.span()
+        if node.style() == .Header {
+            // The array around tables with headers has no place of its own.
+            if node.is_table() { items.push(Item { id: id, header: true, start: span.start, end: span.end }) }
+        } else if has_own_text(node) && span.start >= value_end {
+            let key = node.key_span() ?? span
+            let start = after_blanks(b, line_head(b, key.start))
+            items.push(Item { id: id, header: false, start: start, end: span.end })
+            value_end = span.end
+        }
+    }
+    // `[a.b]` names `a` before a later `[a]` does.
+    items.sort_by { one, other => one.start.cmp(other.start) }
+    Outline { b: b, root: root, items: items, newline: newline_of(b, root) }
+}
+
+/// Whether the node is written out as a value. Other tables are only made by headers and dotted keys.
+priv fn has_own_text(node: Node) -> bool {
+    match node.style() {
+        .Header | .Dotted | .Implicit => false
+        .Plain | .Basic | .Literal | .MultilineBasic | .MultilineLiteral | .Hex | .Octal | .Binary | .Inline => true
+    }
+}
+
+priv fn node_at(o: Outline, id: u64) -> Node from { o } { o.root.node(id) ?? o.root }
+
+/// The table or array a value stands in, leaving out tables that only its dotted key makes.
+priv fn host_of(node: Node) -> u64 {
+    let up = node.parent() ?? node
+    while up.style() == .Dotted { up = up.parent() ?? up }
+    up.id()
+}
+
+/// Whether the node is `id` or somewhere below it.
+priv fn is_within(node: Node, id: u64) -> bool {
+    let at = node
+    // What stands around a node has a smaller number.
+    while at.id() > id { at = at.parent() ?? at }
+    at.id() == id
+}
+
+/// The nodes with a key from `top` down to `node`, without `top`.
+priv fn keyed_below(node: Node, top: u64) -> Vec<u64> {
+    let found: Vec<u64> = []
+    let at = node
+    while at.id() > top {
+        if at.key_bytes().is_some() { found.push(at.id()) }
+        at = at.parent() ?? at
+    }
+    found.reverse()
+    found
+}
+
+/// Writes the name of `node` as it is below `top`, with dots between the keys.
+priv fn push_keys_below(mut out: std.bytes.Bytes, node: Node, top: u64) {
+    let keyed = keyed_below(node, top)
+    for i in 0..keyed.len() {
+        let .Some(part) = node.node(keyed[i]) else { continue }
+        if i > 0 { out.push_byte('.') }
+        push_key(mut out, part.key_bytes() ?? "")
+    }
+}
+
+/// First byte after a byte order mark.
+priv fn body_start(b: [u8]) -> u64 { if std.bytes.starts_with(b, "\u{feff}") { 3 } else { 0 } }
+
+/// The kind of the first line break outside of strings, or of any when there is no other.
+priv fn newline_of(b: [u8], root: Node) -> str {
+    let from: u64 = 0
+    let id: u64 = 1
+    while root.node(id) is .Some(node) {
+        id += 1
+        if node.style() != .MultilineBasic && node.style() != .MultilineLiteral { continue }
+        if has_break(b, from, node.span().start) { break }
+        from = node.span().end
+    }
+    let at = std.bytes.find_byte(b, from, b.len(), '\n')
+    if at == b.len() { at = std.bytes.find_byte(b, 0, b.len(), '\n') }
+    if at > 0 && at < b.len() && b[at - 1] == '\r' { "\r\n" } else { "\n" }
+}
+
+/// Whether a line begins between the two places.
+priv fn has_break(b: [u8], from: u64, to: u64) -> bool { std.bytes.find_byte(b, from, to, '\n') < to }
+
+/// First byte of the line `at` is in.
+priv fn line_head(b: [u8], at: u64) -> u64 {
+    if std.bytes.rfind_byte(b[0..at], '\n') is .Some(before) { before + 1 } else { body_start(b) }
+}
+
+/// Where the line ends that `at` is in, without its line break. Not for places inside of a string.
+priv fn line_stop(b: [u8], at: u64) -> u64 {
+    let stop = std.bytes.find_byte(b, at, b.len(), '\n')
+    if stop > at && stop < b.len() && b[stop - 1] == '\r' { stop - 1 } else { stop }
+}
+
+/// First byte of the line after the one that ends at `stop`, or the end of the text.
+priv fn next_line(b: [u8], stop: u64) -> u64 {
+    if stop >= b.len() { return stop }
+    if b[stop] == '\r' { stop + 2 } else { stop + 1 }
+}
+
+priv fn after_blanks(b: [u8], at: u64) -> u64 {
+    let next = at
+    while next < b.len() && (b[next] == ' ' || b[next] == '\t') { next += 1 }
+    next
+}
+
+/// The blanks at the head of the line `at` is in.
+priv fn indent_span(b: [u8], at: u64) -> Span {
+    let head = line_head(b, at)
+    Span { start: head, end: after_blanks(b, head) }
+}
+
+/// Whether the line that begins at `head` has only blanks.
+priv fn is_empty_line(b: [u8], head: u64) -> bool {
+    let at = after_blanks(b, head)
+    at >= b.len() || b[at] == '\n' || b[at] == '\r'
+}
+
+/// The comment on the same line behind `at`, with or without a comma before it.
+priv fn comment_behind(b: [u8], at: u64) -> Option<Span> {
+    let start = after_blanks(b, at)
+    if start < b.len() && b[start] == ',' { start = after_blanks(b, start + 1) }
+    if start >= b.len() || b[start] != '#' { return .None }
+    .Some(Span { start: start, end: line_stop(b, start) })
+}
+
+/// What stands between two items that have lines of their own.
+@derive(Copy)
+priv struct Gap {
+    /// Where the line of the item before ends, with the comment on it.
+    priv line_end: u64
+    /// The same with the comment lines directly below that item. They belong to it, unless they
+    /// stand directly above a header.
+    priv tail_end: u64
+    /// Where the comment lines directly above the next item begin, or its own line.
+    priv lead: u64
+}
+
+/// The gap before item `i`, or behind the last one. Above the first item `tail_end` is the end of the
+/// last comment that does not lead to it.
+priv fn gap_before(o: Outline, i: u64) -> Gap {
+    let b = o.b
+    let start = body_start(b)
+    let gap = Gap { line_end: start, tail_end: start, lead: start }
+    if i > 0 {
+        let stop = line_stop(b, o.items[i - 1].end)
+        gap = Gap { line_end: stop, tail_end: stop, lead: next_line(b, stop) }
+    }
+    let last = i == o.items.len()
+    let to = if last { b.len() } else { o.items[i].start }
+    let at = gap.lead
+    let comment_end = gap.line_end
+    // Whether there was no empty line yet.
+    let touching = true
+    loop {
+        let mark = after_blanks(b, at)
+        if mark >= to { break }
+        if b[mark] == '#' {
+            comment_end = line_stop(b, mark)
+            if touching && i > 0 { gap.tail_end = comment_end }
+            at = next_line(b, comment_end)
+        } else {
+            touching = false
+            if i == 0 { gap.tail_end = comment_end }
+            at = next_line(b, mark)
+            gap.lead = at
+        }
+    }
+    if last {
+        if i == 0 { gap.tail_end = comment_end }
+        gap.lead = to
+    } else if touching && o.items[i].header {
+        gap.tail_end = gap.line_end
+    }
+    gap
+}
+
+/// The items between two brackets.
+priv struct Brackets {
+    /// First byte inside.
+    priv open: u64
+    /// The closing bracket.
+    priv close: u64
+    priv table: bool
+    priv items: Vec<Item>
+}
+
+/// `shapes` tells how many nodes to skip for a value inside. Without them every node is looked at.
+priv fn brackets_of(b: [u8], node: Node, shapes: [Shape]) -> Brackets {
+    let around = node.span()
+    let found = Brackets { open: around.start + 1, close: around.end - 1, table: node.is_table(), items: [] }
+    let at = found.open
+    let id = node.id() + 1
+    while node.node(id) is .Some(child) {
+        let span = child.span()
+        if span.start >= found.close { break }
+        // Skips the parts of a dotted key, and what stands inside of the item before.
+        if !has_own_text(child) || span.start < at {
+            id += 1
+            continue
+        }
+        found.items.push(Item { id: id, header: false, start: after_separators(b, at), end: span.end })
+        at = span.end
+        id += if shapes.is_empty() { 1 } else { shapes[id].nodes }
+    }
+    found
+}
+
+/// What [[format]] knows of a value before it writes it.
+@derive(Copy)
+priv struct Shape {
+    /// How many nodes there are from this one down.
+    priv nodes: u64
+    /// Characters on one line. Nothing when there is a line break or a comment in it.
+    priv chars: Option<u64>
+    /// Whether its entries stand on several lines.
+    priv spread: bool
+}
+
+/// A comment on a line of its own.
+@derive(Copy)
+priv struct Note {
+    priv span: Span
+    /// Whether there is an empty line between it and what stands before it.
+    priv apart: bool
+}
+
+/// The comments between two places without values between them, and whether an empty line follows the
+/// last of them.
+priv fn notes_in(b: [u8], from: u64, to: u64) -> (Vec<Note>, bool) {
+    let notes: Vec<Note> = []
+    let at = from
+    loop {
+        let mark = after_commas(b, at)
+        let apart = has_empty_line(b, at, std.num.min(mark, to))
+        if mark >= to { return (notes, apart) }
+        at = line_stop(b, mark)
+        notes.push(Note { span: Span { start: mark, end: at }, apart: apart })
+    }
+}
+
+/// Whether the blanks, commas and line breaks between two places make an empty line.
+priv fn has_empty_line(b: [u8], from: u64, to: u64) -> bool {
+    let fresh = false
+    for i in from..to {
+        if b[i] == '\n' {
+            if fresh { return true }
+            fresh = true
+        } else if b[i] == ',' {
+            fresh = false
+        }
+    }
+    false
+}
+
+/// Skips blanks, line breaks, commas and comments.
+priv fn after_separators(b: [u8], at: u64) -> u64 {
+    let next = after_commas(b, at)
+    while next < b.len() && b[next] == '#' { next = after_commas(b, line_stop(b, next)) }
+    next
+}
+
+/// Skips blanks, line breaks and commas.
+priv fn after_commas(b: [u8], at: u64) -> u64 {
+    let next = at
+    while next < b.len() && (b[next] == ',' || is_white(b[next])) { next += 1 }
+    next
+}
+
+/// Whether this is a blank or part of a line break.
+priv fn is_white(c: u8) -> bool { c == ' ' || c == '\t' || c == '\n' || c == '\r' }
+
+priv fn after_white(b: [u8], at: u64) -> u64 {
+    let next = at
+    while next < b.len() && is_white(b[next]) { next += 1 }
+    next
+}
+
+/// Where the blanks and line breaks begin that end at `at`.
+priv fn white_start(b: [u8], at: u64) -> u64 {
+    let start = at
+    while start > 0 && is_white(b[start - 1]) { start -= 1 }
+    start
+}

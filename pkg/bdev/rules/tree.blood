@@ -1,0 +1,42 @@
+/// What a text holds: once as the maker knows it must be, once as a reader shows it.
+namespace bloodytoml_rules
+
+/// A value that is no array and no table.
+@derive(Eq, Show)
+priv enum Held {
+    Text { text: str }
+    Whole { number: i64 }
+    /// Bits of a float. Every NaN is `NAN_BITS`, because TOML leaves their encoding open.
+    Real { bits: u64 }
+    Truth { yes: bool }
+    Time { moment: Moment }
+    /// An array or a table.
+    Nothing
+}
+
+priv const NAN_BITS: u64 = 0x7FF8_0000_0000_0000
+
+priv fn real(number: f64) -> Held { .Real(if number.is_nan() { NAN_BITS } else { std.f64.to_bits(number) }) }
+
+/// One value, array or table. Its place in the list is its number: they follow the order in which
+/// the text first names them.
+@derive(Eq, Show)
+priv struct Item {
+    priv kind: bloodytoml.Kind
+    priv style: bloodytoml.Style
+    priv held: Held
+    priv key: Option<str>
+    priv parent: u64
+    priv children: Vec<u64>
+    priv span: bloodytoml.Span
+    priv key_span: Option<bloodytoml.Span>
+}
+
+/// A value and one of the texts that mean it.
+priv struct Spelled {
+    priv held: Held
+    priv style: bloodytoml.Style = .Plain
+    priv written: str
+    /// Whether TOML 1.0 does not know this way to write it.
+    priv newer: bool = false
+}

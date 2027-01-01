@@ -1,0 +1,14 @@
+// A zero-copy TOML node borrows its input bytes and cannot outlive them.
+namespace misuse
+
+fn parse_temp(mut scratch: bloodytoml.Scratch) -> bloodytoml.Node from { scratch } fails { bloodytoml.Error } {
+    let bytes = std.bytes.of_str("a = 1\n")
+    scratch.parse_view(bytes.view_of())? //~ view_escapes
+}
+//~ fixed
+namespace misuse
+
+fn parse_temp(mut scratch: bloodytoml.Scratch) -> u64 fails { bloodytoml.Error } {
+    let bytes = std.bytes.of_str("a = 1\n")
+    scratch.parse_view(bytes.view_of())?.len()
+}

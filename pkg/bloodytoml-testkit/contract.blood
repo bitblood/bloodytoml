@@ -1,0 +1,157 @@
+namespace bloodytoml_testkit
+
+/// Contract check: `parse`, `Doc.parse_into` (reused document), and zero-copy `Scratch.parse_view`
+/// must agree on the parsed `Table` or exact `Error` for `input`.
+pub fn check_reader_agreement(
+    input: [u8],
+    options: bloodytoml.Options = bloodytoml.Options {},
+) needs { std.test.Asserts } {
+    let direct = try bloodytoml.parse(input, options)
+
+    let reused = bloodytoml.Doc.new()
+    // Seed with prior content to verify `parse_into` clears old state completely.
+    let seed_res = try reused.parse_into("stale = 999\n[old]\nk = \"v\"\n")
+    if seed_res is .Err(seed_err) {
+        std.test.fail_msg("internal seed parse_into failed: ${seed_err}")
+    }
+    let into_res = try reused.parse_into(input, options)
+
+    let scratch = bloodytoml.Scratch.new()
+    let view_table: Result<bloodytoml.Value, bloodytoml.Error> = match try scratch.parse_view(input, options) {
+        .Ok(root) => .Ok(root.to_value())
+        .Err(e) => .Err(e)
+    }
+
+    let outcome: Result<(), str> = match direct {
+        .Ok(doc) => {
+            let expected = doc.to_table()
+            match into_res {
+                .Err(e) => .Err("parse succeeded but Doc.parse_into failed: ${e}")
+                .Ok(()) => {
+                    if reused.to_table() != expected {
+                        .Err("Doc.parse_into produced a different table than parse")
+                    } else {
+                        match view_table {
+                            .Err(e) => .Err("parse succeeded but Scratch.parse_view failed: ${e}")
+                            .Ok(val) => {
+                                let expected_val: bloodytoml.Value = .Table { table: expected }
+                                if val != expected_val {
+                                    .Err("Scratch.parse_view produced a different table than parse")
+                                } else {
+                                    .Ok(())
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        .Err(err) => {
+            match into_res {
+                .Ok(()) => .Err("parse failed (${err}) but Doc.parse_into succeeded")
+                .Err(into_err) => {
+                    if into_err != err {
+                        .Err("Doc.parse_into error (${into_err}) != parse error (${err})")
+                    } else if !reused.is_empty() {
+                        .Err("Doc.parse_into did not leave Doc empty after error")
+                    } else {
+                        match view_table {
+                            .Ok(_) => .Err("parse failed (${err}) but Scratch.parse_view succeeded")
+                            .Err(view_err) => {
+                                if view_err != err {
+                                    .Err("Scratch.parse_view error (${view_err}) != parse error (${err})")
+                                } else {
+                                    .Ok(())
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    expect_unit(outcome)
+}
+
+/// Contract check: every document accepted by strict TOML 1.0 must also be accepted by TOML 1.1
+/// with the exact same `Table`.
+pub fn check_v1_0_subset_of_v1_1(input: [u8]) needs { std.test.Asserts } {
+    let v10_res = try bloodytoml.parse(input, bloodytoml.Options { spec: .V1_0 })
+    if v10_res is .Ok(doc10) {
+        let doc11 = harness_v1_1().assert_parses(input)
+        if doc10.to_table() != doc11.to_table() {
+            std.test.fail_msg(
+                "TOML 1.0 and 1.1 parsed different tables:\n  1.0: ${doc10.to_table()}\n  1.1: ${doc11.to_table()}",
+            )
+        }
+    }
+}
+
+/// Contract check: emitting `input` yields valid TOML 1.0 that round-trips identically under
+/// both TOML 1.0 and TOML 1.1.
+pub fn check_emit_v1_0_roundtrip(
+    input: [u8],
+    options: bloodytoml.Options = bloodytoml.Options {},
+) needs { std.test.Asserts } {
+    let h = harness(options.spec).with_options(options)
+    let _ = h.assert_emit_roundtrip(input)
+}
+
+/// Contract check: formatting `text` preserves semantics and is idempotent on a second pass.
+pub fn check_format_contract(
+    text: str,
+    options: bloodytoml.FormatOptions = bloodytoml.FormatOptions {},
+) needs { std.test.Asserts } {
+    let base = harness(options.spec)
+    let h = Harness { format_options: options, ..base }
+    let _ = h.assert_format_stable(text)
+}
+
+/// Contract check: a failing edit must fail with `expected_kind` and leave `editor.text()`
+/// byte-for-byte identical to the original `text`.
+pub fn check_failed_edit_unchanged(
+    text: str,
+    op: (mut bloodytoml.Editor) -> Result<(), bloodytoml.EditError>,
+    expected_kind: bloodytoml.EditErrorKind,
+    options: bloodytoml.Options = bloodytoml.Options {},
+) needs { std.test.Asserts } {
+    let h = harness(options.spec).with_options(options)
+    let editor_res: Result<bloodytoml.Editor, str> = match try h.open_editor(text) {
+        .Ok(e) => .Ok(e)
+        .Err(err) => .Err("failed to open editor on text: ${err}")
+    }
+    let editor = expect_ok(move editor_res)
+    let res = op(mut editor)
+    match res {
+        .Ok(()) => std.test.fail_msg("expected edit error ${expected_kind}, but edit succeeded")
+        .Err(err) => {
+            assert_edit_error_matches(err, expected_kind)
+            if editor.text() != text {
+                std.test.fail_msg(
+                    "failed edit mutated document text:\n  before:\n${text}\n  after:\n${editor.text()}",
+                )
+            }
+        }
+    }
+}
+
+/// Run the full document contract suite on valid TOML `text`: reader agreement, TOML 1.0/1.1
+/// subset monotonicity, TOML 1.0 emit roundtrip, and format stability.
+pub fn check_full_document_contract(
+    text: str,
+    options: bloodytoml.Options = bloodytoml.Options {},
+) needs { std.test.Asserts } {
+    check_reader_agreement(text, options)
+    check_v1_0_subset_of_v1_1(text)
+    check_emit_v1_0_roundtrip(text, options)
+    check_format_contract(
+        text,
+        bloodytoml.FormatOptions {
+            spec: options.spec,
+            max_input_bytes: options.max_input_bytes,
+            max_depth: options.max_depth,
+            max_nodes: options.max_nodes,
+            hash_seed: options.hash_seed,
+        },
+    )
+}

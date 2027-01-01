@@ -1,0 +1,397 @@
+namespace bloodytoml
+
+test "a table keeps the order in which keys were added" {
+    let t = Table.new()
+    assert t.insert("port", .Int(1)) == .None
+    assert t.insert("host", .Str("a")) == .None
+    assert t.insert("port", .Int(2)) == .Some(.Int(1))
+    assert t.len() == 2
+    let .Some(port) = t.get("port") else { fail std.NotFound {} }
+    assert port == .Int(2)
+}
+
+/// A table with one key of every kind.
+priv fn one_of_each() -> Table {
+    let t = Table.new()
+    let inner = Table.new()
+    let _ = inner.insert("x", .Int(1))
+    let _ = t.insert("str", .Str("text"))
+    let _ = t.insert("int", .Int(-5))
+    let _ = t.insert("float", .Float(1.5))
+    let _ = t.insert("bool", .Bool(true))
+    if DateTime.parse("1979-05-27") is .Some(day) { let _ = t.insert("day", .DateTime(day)) }
+    let _ = t.insert("array", .Array([.Int(1), .Str("two")]))
+    let _ = t.insert("table", .Table(move inner))
+    t
+}
+
+/// The value at the end of a name, or a value no test looks for.
+priv fn value_named(t: Table, name: str) -> Value fails { Error } {
+    if t.find(name)? is .Some(found) { found.to_owned() } else { .Str("nothing here") }
+}
+
+test "a value says what it is and gives only that" {
+    let t = one_of_each()
+    let kinds: Vec<Kind> = [.Str, .Int, .Float, .Bool, .DateTime, .Array, .Table]
+    assert t.len() == kinds.len()
+    for i in 0..kinds.len() {
+        let .Some(v) = t.value_at(i) else { fail std.NotFound {} }
+        let kind = kinds[i]
+        assert v.kind() == kind
+        assert (v is .Str { .. }) == (kind == .Str) && (v is .Int { .. }) == (kind == .Int)
+        assert (v is .Float { .. }) == (kind == .Float) && (v is .Bool { .. }) == (kind == .Bool)
+        assert (v is .DateTime { .. }) == (kind == .DateTime)
+        assert (v is .Array { .. }) == (kind == .Array) && (v is .Table { .. }) == (kind == .Table)
+        assert v.as_str().is_some() == (kind == .Str) && v.as_str_bytes().is_some() == (kind == .Str)
+        assert v.as_bool().is_some() == (kind == .Bool) && v.as_datetime().is_some() == (kind == .DateTime)
+        assert v.as_i64().is_some() == (kind == .Int)
+        assert v.as_f64().is_some() == (kind == .Float || kind == .Int)
+        // -5 is no unsigned number.
+        assert v.as_u64().is_none()
+        assert v.len() == (if kind == .Array { 2 } else if kind == .Table { 1 } else { 0 })
+    }
+}
+
+test "numbers are given only when nothing is lost" {
+    let big: i64 = 9_007_199_254_740_993
+    assert Value.Int(7).as_u64() == .Some(7) && Value.Int(7).as_f64() == .Some(7.0)
+    assert Value.Int(big - 1).as_f64() == .Some(9_007_199_254_740_992.0)
+    assert Value.Int(big).as_f64().is_none() && Value.Int(-big).as_f64().is_none()
+    assert Value.Int(std.i64.MIN).as_f64().is_none() && Value.Int(std.i64.MIN).as_i64() == .Some(std.i64.MIN)
+    assert Value.Float(1.0).as_i64().is_none()
+}
+
+test "get, at and find lead into a value" {
+    let v = Value.Table(one_of_each())
+    let .Some(array) = v.get("array") else { fail std.NotFound {} }
+    let .Some(second) = array.at(1) else { fail std.NotFound {} }
+    assert second.as_str() == .Some("two")
+    assert array.at(2).is_none() && array.get("array").is_none() && v.get("nothing").is_none()
+    let .Some(first) = v.at(0) else { fail std.NotFound {} }
+    assert first.as_str() == .Some("text") && first.at(0).is_none()
+    for name in ["array[0]", "array[-2]", "table.x", "table.\"x\"", "'table'.x"] {
+        let .Some(found) = v.find(name)? else { fail std.NotFound {} }
+        assert found.as_i64() == .Some(1)
+    }
+    for name in ["array[2]", "array[-3]", "array.x", "table[0]", "table.y", "table.x.y", "str.x", "nothing.at.all"] {
+        assert v.find(name)?.is_none()
+    }
+    assert array.find("[1]")?.is_some()
+}
+
+test "a name that is not written right points into the name" {
+    let t = one_of_each()
+    let .Err(e) = try t.find("a.\"é\"..b") else { fail std.NotFound {} }
+    assert e.kind == .BadName && e.key == "a.\"é\"..b" && e.line == 1
+    assert e.offset == 7 && e.column == 7
+    assert (try Value.Table(one_of_each()).find("")) is .Err(Error { kind: .BadName, .. })
+}
+
+test "a value is shown as one line of TOML" {
+    assert "${Value.Table(one_of_each())}"
+        == "{ str = \"text\", int = -5, float = 1.5, bool = true, day = 1979-05-27, array = [1, \"two\"], table = { x = 1 } }"
+    assert "${one_of_each()}" == "${Value.Table(one_of_each())}"
+    assert "${Value.Str("a\nb")}" == "\"a\\nb\""
+}
+
+test "values are equal when every bit and the order of keys are" {
+    let a = Table.new()
+    let _ = a.insert("x", .Int(1))
+    let _ = a.insert("y", .Float(std.f64.NAN))
+    assert a == a.clone()
+    let b = Table.new()
+    let _ = b.insert("y", .Float(std.f64.NAN))
+    let _ = b.insert("x", .Int(1))
+    assert a != b
+    assert Value.Float(0.0) != Value.Float(-0.0) && Value.Float(1.0) != Value.Int(1)
+    // TOML writes no more of a NaN than its sign.
+    assert Value.Float(std.f64.from_bits(0x7FF8_0000_0000_0001)) == Value.Float(std.f64.NAN)
+    assert Value.Float(-std.f64.NAN) != Value.Float(std.f64.NAN)
+    assert Value.Array([.Int(1), .Int(2)]) != Value.Array([.Int(1)])
+    assert Value.Array([]) != Value.Table(Table.new())
+}
+
+priv fn keys_of(t: Table) -> Vec<str> {
+    let keys: Vec<str> = []
+    for i in 0..t.len() { if t.key_at(i) is .Some(key) { keys.push(key.to_owned()) } }
+    keys
+}
+
+test "remove keeps the order of the others, in small and in large tables" {
+    for size in [3u64, 8, 9, 10, 200] {
+        let t = Table.new()
+        for i in 0..size { let _ = t.insert("key ${i}", .Int(i.to_i64())) }
+        assert t.remove("nothing").is_none()
+        assert t.remove("key 1") == .Some(.Int(1))
+        assert t.remove("key 1").is_none() && !t.contains("key 1") && t.len() == size - 1
+        // Every other key is still found, and in its place.
+        for i in 0..size {
+            if i == 1 { continue }
+            let .Some(v) = t.get("key ${i}") else { fail std.NotFound {} }
+            assert v.as_u64() == .Some(i) && t.contains("key ${i}")
+            let place = if i == 0 { 0 } else { i - 1 }
+            let .Some(key) = t.key_at(place) else { fail std.NotFound {} }
+            assert key == "key ${i}"
+        }
+        assert t.key_at(size - 1).is_none() && t.value_at(size - 1).is_none()
+        // A key that comes back stands at the end.
+        assert t.insert("key 1", .Int(1)).is_none()
+        assert t.key_at(size - 1) is .Some(key) && key == "key 1"
+    }
+}
+
+test "retain keeps what the caller wants and its order" {
+    let t = Table.new()
+    for i in 0u64..50 { let _ = t.insert("${i}", .Int(i.to_i64())) }
+    t.retain { key, v => key != "7" && v.as_i64() is .Some(n) && n % 2 == 1 }
+    assert t.len() == 24 && t.contains("9") && !t.contains("7") && !t.contains("8")
+    assert std.text.join(keys_of(t), " ").starts_with("1 3 5 9 11 13 ")
+    t.retain { _, _ => false }
+    assert t.is_empty() && t.get("9").is_none()
+}
+
+test "sort_keys sorts by bytes, also in tables further in" {
+    let inner = Table.new()
+    for key in ["b", "a"] { let _ = inner.insert(key.clone(), .Int(1)) }
+    let t = Table.new()
+    for key in ["é", "z", "", "a.b", "B", "a"] { let _ = t.insert(key.clone(), .Array([.Table(inner.clone()), .Int(1)])) }
+    let _ = t.insert("c", .Table(inner.clone()))
+    t.sort_keys()
+    assert keys_of(t) == ["", "B", "a", "a.b", "c", "z", "é"]
+    let .Some(deep) = t.find("z[0]")? else { fail std.NotFound {} }
+    assert "${deep}" == "{ a = 1, b = 1 }"
+    assert "${value_named(t, "c")?}" == "{ a = 1, b = 1 }"
+    // The keys are found in their new places.
+    assert t.get("é").is_some() && t.get("").is_some()
+}
+
+test "a value is changed in place" {
+    let t = one_of_each()
+    assert t.modify("int") { mut v => v = .Int((v.as_i64() ?? 0) * 2) }
+    assert value_named(t, "int")? == .Int(-10)
+    assert !t.modify("nothing") { mut v => v = .Int(0) }
+    let changed = t.modify("table") { mut v =>
+        assert v.modify_table { mut inner => let _ = inner.insert("y", .Int(2)) }
+        assert !v.modify_array { mut items => items.clear() }
+    }
+    assert changed && "${value_named(t, "table")?}" == "{ x = 1, y = 2 }"
+    let _ = t.modify("array") { mut v =>
+        assert !v.modify_table { mut inner => let _ = inner.remove("x") }
+        assert v.modify_array { mut items => items.push(.Bool(false)) }
+    }
+    assert "${value_named(t, "array")?}" == "[1, \"two\", false]"
+    assert t.len() == 7
+}
+
+test "to_value and to_table hold what the text holds" {
+    let doc = parse("a = 'x'\n[t]\nn = 0x10\nd = 07:32:00\nf = -0.0\n[[t.many]]\nz = [1, [true]]\n[[t.many]]\n[b]\n[t.late]\nq = \"\\u00e9\"\n")?
+    let t = doc.to_table()
+    let want = "{ a = \"x\", t = { n = 16, d = 07:32:00, f = -0.0, many = [{ z = [1, [true]] }, {}], late = { q = \"é\" } }, b = {} }"
+    assert "${t}" == want
+    assert doc.root().to_value() == .Table(move t)
+    let .Some(many) = doc.root().find("t.many")? else { fail std.NotFound {} }
+    assert "${many.to_value()}" == "[{ z = [1, [true]] }, {}]"
+    assert parse("")?.to_table().is_empty()
+}
+
+/// Steps the virtual machine takes to add `count` keys.
+priv fn steps_to_fill(count: u64) -> u64 {
+    let before = std.perf.steps()
+    let t = Table.new()
+    for i in 0..count { let _ = t.insert("key ${i}", .Bool(true)) }
+    assert t.len() == count
+    std.perf.steps() - before
+}
+
+@tag("vm")
+test "adding twice as many keys takes twice the work" (_seed: u64, mut t: std.Tape) {
+    let count = 300 + t.pick(200)
+    assert steps_to_fill(2 * count) < steps_to_fill(count) * 5 / 2
+}
+
+/// Steps the virtual machine takes for `count` keys that all have the same hash.
+priv fn steps_with_one_hash(count: u64) -> u64 {
+    let entries: Vec<Entry> = []
+    let index = empty_index()
+    let before = std.perf.steps()
+    for i in 0..count {
+        let key = "key ${i}"
+        assert find_in_index(index, entries, key, 7).is_none()
+        entries.push(Entry { key: move key, value: .Bool(true) })
+        add_to_index(mut index, entries, 7)
+    }
+    for i in 0..count { assert find_in_index(index, entries, entries[i].key, 7) == .Some(i) }
+    assert find_in_index(index, entries, "key", 7).is_none()
+    std.perf.steps() - before
+}
+
+@tag("vm")
+test "keys that all look alike do not make a table slow" (_seed: u64, mut t: std.Tape) {
+    let count = 150 + t.pick(100)
+    assert steps_with_one_hash(2 * count) < steps_with_one_hash(count) * 5 / 2
+}
+
+test "keys chosen to share a place are all found" {
+    // Every key wants the first of 1,024 places.
+    let t = Table.new()
+    let keys: Vec<str> = []
+    let i: u64 = 0
+    while keys.len() < 300 {
+        let key = "k${i}"
+        i += 1
+        if value_hash(key) & 1023 != 0 { continue }
+        assert t.insert(key.clone(), .Int(i.to_i64())).is_none()
+        keys.push(move key)
+    }
+    for i in 0..keys.len() { assert t.contains(keys[i]) }
+    assert keys_of(t) == keys
+    assert t.remove(keys[150]).is_some() && !t.contains(keys[150]) && t.contains(keys[299])
+}
+
+/// `depth` arrays and tables in turn inside each other.
+priv fn nested(depth: u64) -> Value {
+    let v = Value.Int(1)
+    for i in 0..depth {
+        if i % 2 == 0 {
+            v = .Array([move v])
+        } else {
+            let t = Table.new()
+            let _ = t.insert("k", move v)
+            v = .Table(move t)
+        }
+    }
+    v
+}
+
+test "a deep value can be compared, shown, sorted, written and serialized iteratively" {
+    let v = nested(6_000)
+    let same = v.clone()
+    assert v == same && v != nested(5_998)
+    assert "${v}".len() > 6_000
+    assert std.json.encode(v).len() > 6_000
+    let t = Table.new()
+    let _ = t.insert("v", move v)
+    t.sort_keys()
+    assert t.get("v") is .Some(sorted) && sorted == same
+    let doc = parse(emit(t), max_depth: 6_005)?
+    assert doc.to_table() == t && doc.emit() == emit(t)
+}
+
+test "a value of any depth can be copied and dropped" {
+    let v = nested(100_000)
+    let same = v.clone()
+    assert same.len() == 1 && v.len() == 1
+}
+
+/// Text with everything that is hard to write: quotes, escapes, control characters and line breaks.
+priv fn text_from_tape(mut t: std.Tape) -> str {
+    let parts: Vec<str> = [
+        "a", "Z", "0", "_", "-", " ", ".", "#", "=", "[", "]", "{", "}", ",", "/", "\"", "\"\"\"", "'", "'''", "\\", "\\u",
+        "\n", "\r", "\r\n", "\t", "\u{0}", "\u{8}", "\u{C}", "\u{1B}", "\u{1F}", "\u{7F}", "\u{80}", "\u{85}", "é", "\u{2028}",
+        "\u{FEFF}", "\u{FFFD}", "\u{10FFFF}", "some more words",
+    ]
+    let text = ""
+    for _ in 0..t.pick(12) { text.push(parts[t.pick(parts.len())]) }
+    text
+}
+
+/// Mostly short bare keys, sometimes anything at all.
+priv fn key_from_tape(mut t: std.Tape) -> str {
+    if t.pick(4) == 0 { text_from_tape(mut t) } else { "${if t.bool() { "k" } else { "key-" }}${t.pick(30)}" }
+}
+
+priv fn float_from_tape(mut t: std.Tape) -> f64 {
+    let known: Vec<f64> = [
+        0.0, -0.0, 1.0, -1.0, 0.1, 1e15, 1e16, 1e17, 1e21, 1e22, 1e-5, 1e-6, 1e-7, 5e-324, 2.2250738585072014e-308,
+        1.7976931348623157e308, 9_007_199_254_740_993.0, std.f64.INFINITY, -std.f64.INFINITY, std.f64.NAN, -std.f64.NAN,
+    ]
+    match t.pick(3) {
+        0 => known[t.pick(known.len())]
+        1 => std.f64.from_bits(t.pick_any())
+        _ => t.int_span(-1_000_000, 1_000_000).to_f64() / 1_000.0
+    }
+}
+
+priv fn int_from_tape(mut t: std.Tape) -> i64 {
+    match t.pick(4) {
+        0 => std.i64.MIN
+        1 => std.i64.MAX
+        2 => t.pick_any().cast_signed()
+        _ => t.int_span(-1_000, 1_000)
+    }
+}
+
+/// A number with zeros in front, so that it has `width` digits.
+priv fn digits(number: u64, width: u64) -> str {
+    let text = "${number}"
+    while text.len() < width { text = "0${text}" }
+    text
+}
+
+/// Any date, time or both, the way TOML 1.0 writes them.
+priv fn moment_text_from_tape(mut t: std.Tape) -> str {
+    let day = "${digits(t.pick(10_000), 4)}-${digits(1 + t.pick(12), 2)}-${digits(1 + t.pick(28), 2)}"
+    let clock = "${digits(t.pick(24), 2)}:${digits(t.pick(60), 2)}:${digits(t.pick(61), 2)}"
+    if t.bool() {
+        clock.push(".")
+        for _ in 0..1 + t.pick(9) { clock.push("${t.pick(10)}") }
+    }
+    match t.pick(5) {
+        0 => day
+        1 => clock
+        2 => "${day}T${clock}"
+        3 => "${day}T${clock}Z"
+        _ => "${day}T${clock}${if t.bool() { "+" } else { "-" }}${digits(t.pick(24), 2)}:${digits(t.pick(60), 2)}"
+    }
+}
+
+/// Any value, with at most `depth` arrays and tables inside each other.
+priv fn value_from_tape(mut t: std.Tape, depth: u64) -> Value {
+    match t.pick(if depth == 0 { 6 } else { 10 }) {
+        0 => .Str(text_from_tape(mut t))
+        1 => .Int(int_from_tape(mut t))
+        2 => .Float(float_from_tape(mut t))
+        3 => .Bool(t.bool())
+        4 => if DateTime.parse(moment_text_from_tape(mut t)) is .Some(moment) { .DateTime(moment) } else { .Bool(false) }
+        5 => .Array([.Int(t.int_span(-9, 9)) for _ in 0..t.pick(40)])
+        6 => .Array([value_from_tape(mut t, depth - 1) for _ in 0..t.pick(6)])
+        7 => .Array([Value.Table(table_from_tape(mut t, depth - 1)) for _ in 0..t.pick(4)])
+        _ => .Table(table_from_tape(mut t, depth - 1))
+    }
+}
+
+priv fn table_from_tape(mut t: std.Tape, depth: u64) -> Table {
+    let table = Table.new()
+    for _ in 0..t.pick(7) { let _ = table.insert(key_from_tape(mut t), value_from_tape(mut t, depth)) }
+    table
+}
+
+test "a table finds what a plain list of its keys holds" (seed: u64) {
+    let t = std.tape.fresh(seed)
+    let table = Table.new()
+    let list: Vec<(str, i64)> = []
+    for i in 0u64..200 {
+        let key = "${t.pick(60)}"
+        let place = list.find_index { entry => entry.0 == key }
+        match t.pick(4) {
+            0 => {
+                let old = table.remove(key)
+                assert old.is_some() == place.is_some()
+                if place is .Some(at) {
+                    let _ = list.try_remove(at)
+                }
+            }
+            1 => assert table.contains(key) == place.is_some()
+            _ => {
+                let old = table.insert(key.clone(), .Int(i.to_i64()))
+                assert old.is_some() == place.is_some()
+                if place is .Some(at) { list[at].1 = i.to_i64() } else { list.push((move key, i.to_i64())) }
+            }
+        }
+    }
+    assert table.len() == list.len()
+    for i in 0..list.len() {
+        assert table.key_at(i) is .Some(key) && key == list[i].0
+        assert table.get(list[i].0) is .Some(value) && value.as_i64() == .Some(list[i].1)
+    }
+}

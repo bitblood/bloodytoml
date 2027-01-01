@@ -1,0 +1,169 @@
+/// The reader a rule looks at: bloodytoml itself, or bloodytoml with a mistake planted into its answers.
+///
+/// A rule that lets every mistake pass proves nothing, see `notices_tests.blood`.
+namespace bloodytoml_rules
+
+@derive(Copy, Eq, Show)
+priv enum Reader {
+    /// bloodytoml as it is. All others make one mistake.
+    Sound
+    /// `0xff` is one more than it says.
+    HexOffByOne
+    /// `-0.0` becomes `0.0`.
+    MinusZeroLost
+    /// A string with escapes loses its last character.
+    EscapeCutsString
+    /// `-07:00` becomes `+07:00`.
+    OffsetTurned
+    /// A fraction of a second keeps six digits.
+    NanosLost
+    /// The last value of a text is not there.
+    LastValueLost
+    /// The last two keys of a table change places.
+    KeysSwapped
+    /// The last value ends one byte too late.
+    SpanTooLong
+    /// `'text'` is called `"text"`.
+    StyleForgotten
+    /// A key that is there twice counts once.
+    DuplicateAccepted
+    /// What came with TOML 1.1 is accepted in a 1.0 text.
+    NewerAccepted
+    /// Every number that is refused is called a bad date.
+    WrongReason
+    /// The error is one byte further than it should be, its line and column are right.
+    ErrorTooLate
+    /// An error at the end is after the end.
+    ErrorPastEnd
+    /// The column counts bytes, not characters.
+    ColumnInBytes
+    /// `get` answers the next value.
+    GetTakesNext
+    /// `path` does not quote a key.
+    PathWithoutQuotes
+    /// `as_u64` also answers for a negative number.
+    NegativeAsUnsigned
+    /// `place` counts lines from 0.
+    LineFromZero
+    /// A document that is used again keeps a value of the text before.
+    OldValueKept
+    /// A document that is used again counts the lines of an error from the text before.
+    OldLinesCounted
+    /// The view that keeps no copy has no comment in it.
+    ViewLosesStyle
+    /// Another `hash_seed` finds another duplicate.
+    SeedChangesResult
+    /// As TOML 1.1, `0o17` is another number.
+    NewerReadsOctalWrong
+    /// As TOML 1.1, a text with `\r\n` is refused.
+    NewerRefusesCrlf
+    /// No limit is looked at.
+    LimitsForgotten
+    /// Every limit is one too high.
+    LimitsOffByOne
+    /// Every key is compared with all keys before it.
+    ComparesAllKeys
+    /// Something is allocated for every text.
+    Allocates
+}
+
+/// Reads a text in one of the ways, see [[read_as]].
+priv fn ask(r: Reader, way: Way, text: [u8], options: bloodytoml.Options, mut used: bloodytoml.Doc, mut scratch: bloodytoml.Scratch) -> Outcome {
+    let given = options
+    if r == .NewerAccepted { given.spec = .V1_1 }
+    if r == .LimitsForgotten { given = bloodytoml.Options { spec: options.spec } }
+    if r == .LimitsOffByOne {
+        given.max_input_bytes += 1
+        given.max_depth += 1
+        given.max_nodes += 1
+    }
+    let old = if r == .OldValueKept || r == .OldLinesCounted { tree_of(used.root()) } else { [] }
+    match read_as(way, text, given, mut used, mut scratch) {
+        .Read(tree) => {
+            let out = tree.clone()
+            spoil_tree(r, mut out)
+            let again = way == .Into || way == .BytesInto || way == .View
+            if r == .OldValueKept && again && old.len() > out.len() { out.push(old[old.len() - 1].clone()) }
+            if r == .ViewLosesStyle && way == .View { for item in mut out { item.style = .Plain } }
+            if r == .NewerReadsOctalWrong && options.spec == .V1_1 {
+                for item in mut out { if item.style == .Octal { item.held = .Whole(8) } }
+            }
+            if r == .NewerRefusesCrlf && options.spec == .V1_1 && std.text.from_utf8_lossy(text).contains("\r\n") {
+                if (try bloodytoml.parse("\r")) is .Err(e) { return .Refused(e.clone()) }
+            }
+            .Read(out)
+        }
+        .Refused(e) => {
+            let error = e.clone()
+            if r == .DuplicateAccepted && error.kind is .DuplicateKey { .. } { return .Read([]) }
+            if r == .SeedChangesResult && options.hash_seed != 0 { error.offset = 0 }
+            if r == .OldLinesCounted && way != .Bytes { error.line += old.len() / 2 }
+            spoil_error(r, mut error, text)
+            .Refused(error)
+        }
+    }
+}
+
+priv fn spoil_tree(r: Reader, mut tree: Vec<Item>) {
+    match r {
+        .LastValueLost => if tree.len() > 1 {
+            let last = tree.len() - 1
+            let parent = tree[last].parent
+            let count = tree[parent].children.len()
+            tree[parent].children.truncate(count - 1)
+            tree.truncate(last)
+        }
+        .KeysSwapped => for item in mut tree {
+            let count = item.children.len()
+            if item.kind == .Table && count > 1 { item.children.swap(count - 1, count - 2) }
+        }
+        .SpanTooLong => if tree.len() > 1 {
+            let last = tree.len() - 1
+            tree[last].span.end += 1
+        }
+        _ => for item in mut tree { spoil_item(r, mut item) }
+    }
+}
+
+priv fn spoil_item(r: Reader, mut item: Item) {
+    if r == .StyleForgotten && item.style == .Literal { item.style = .Basic }
+    match item.held {
+        .Whole(number) => if r == .HexOffByOne && item.style == .Hex { item.held = .Whole(number.wrapping_add(1)) }
+        .Real(bits) => if r == .MinusZeroLost && bits == 1 << 63 { item.held = .Real(0) }
+        .Text(text) => {
+            let escaped = item.style == .Basic && item.span.end - item.span.start > text.len() + 2
+            if r == .EscapeCutsString && escaped { item.held = .Text(text[0..std.text.floor_char_boundary(text, text.len() - 1)].clone()) }
+        }
+        .Time(m) => {
+            if r == .OffsetTurned { item.held = .Time(Moment { offset: -m.offset, ..m }) }
+            if r == .NanosLost { item.held = .Time(Moment { nano: m.nano / 1000 * 1000, ..m }) }
+        }
+        .Truth(_) | .Nothing => ()
+    }
+}
+
+priv fn spoil_error(r: Reader, mut e: bloodytoml.Error, text: [u8]) {
+    if r == .WrongReason && e.kind == .BadNumber { e.kind = .BadDateTime }
+    if r == .ErrorTooLate && e.offset < text.len() { e.offset += 1 }
+    if r == .ErrorPastEnd && e.offset == text.len() { e.offset += 1 }
+    if r == .ColumnInBytes {
+        let start = e.offset
+        while start > 0 && text[start - 1] != '\n' { start -= 1 }
+        e.column = e.offset - start + 1
+    }
+}
+
+/// Asks every function of every node, see [[seen_all]].
+priv fn look(r: Reader, root: bloodytoml.Node) -> Vec<Seen> {
+    let all = seen_all(root)
+    for s in mut all {
+        if r == .GetTakesNext && s.got is .Some(id) { s.got = .Some(id + 1) }
+        if r == .PathWithoutQuotes && s.path.contains("\"") { s.found = found_at(root, s.path.replace("\"", "")) }
+        if r == .NegativeAsUnsigned && s.as_i64 is .Some(number) { s.as_u64 = .Some(number.unsigned_abs()) }
+        if r == .LineFromZero { s.place.line -= 1 }
+        if r == .SpanTooLong && s.item.style == .Plain && s.id > 0 { s.item.span.end += 1 }
+        if r == .HexOffByOne { spoil_item(r, mut s.item) }
+        if r == .EscapeCutsString { spoil_item(r, mut s.item) }
+    }
+    all
+}

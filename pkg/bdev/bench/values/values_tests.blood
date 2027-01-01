@@ -1,0 +1,11 @@
+namespace bloodytoml_values_bench
+
+test "the texts hold 100,000 keys and read back" {
+    assert flat().len() == 100_000
+    assert bloodytoml.parse(bloodytoml.emit(flat()))?.to_table() == flat()
+    let text = bloodytoml.emit(records())
+    // Two tags each, and the array of items itself.
+    assert bloodytoml.parse(text)?.node_count() == 2 + 20_000 * 8
+    assert bloodytoml.decode<Shop>(text)? == shop()
+    assert bloodytoml.decode<Shop>(bloodytoml.encode(shop())?)? == shop()
+}

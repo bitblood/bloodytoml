@@ -1,0 +1,9 @@
+//~ prints port 8080 on line 3
+namespace my_app
+
+pub fn main() needs { std.sys.Stdio } fails { bloodytoml.Error, std.sys.IoError } {
+    let doc = bloodytoml.parse("# Where to listen.\n[server]\nport = 8080\n")?
+    if doc.root().find("server.port")? is .Some(port) && port.as_u64() is .Some(number) {
+        std.sys.Stdio.write_out("port ${number} on line ${port.place().line}\n")?
+    }
+}

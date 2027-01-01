@@ -1,0 +1,132 @@
+namespace bloodytoml
+
+/// The date or time as it is shown again, or `-`.
+priv fn moment(text: str) -> str { if DateTime.parse(text) is .Some(value) { "$value" } else { "-" } }
+
+priv fn padded(value: u64, width: u64) -> str {
+    let digits = "$value"
+    "${std.text.repeat("0", width - std.num.min(width, digits.len()))}${digits}"
+}
+
+test "the four forms" {
+    for (text, want) in [
+        ("1979-05-27T07:32:00Z", "1979-05-27T07:32:00Z"), ("1979-05-27t07:32:00z", "1979-05-27T07:32:00Z"),
+        ("1979-05-27 07:32:00Z", "1979-05-27T07:32:00Z"), ("1979-05-27T07:32Z", "1979-05-27T07:32:00Z"),
+        ("1979-05-27T00:32:00.999999-07:00", "1979-05-27T00:32:00.999999-07:00"), ("1979-05-27T00:32+05:30", "1979-05-27T00:32:00+05:30"),
+        ("1979-05-27T00:32:00-00:30", "1979-05-27T00:32:00-00:30"), ("1979-05-27T00:32:00+00:00", "1979-05-27T00:32:00Z"),
+        ("1979-05-27T07:32:00", "1979-05-27T07:32:00"), ("1979-05-27 07:32", "1979-05-27T07:32:00"), ("1979-05-27", "1979-05-27"),
+        ("07:32:00", "07:32:00"), ("07:32", "07:32:00"), ("07:32:00.5", "07:32:00.5"), ("00:00:00.000000001", "00:00:00.000000001"),
+        ("0000-01-01", "0000-01-01"), ("9999-12-31T23:59:59.999999999Z", "9999-12-31T23:59:59.999999999Z"),
+    ] {
+        assert moment(text) == want
+    }
+}
+
+test "what is no date or time" {
+    for text in ["", "1", "1979", "1979-05", "1979-5-27", "1979-05-2", "979-05-27", "11979-05-27", "1979/05/27", "1979-05-27T", "1979-05-27 ", "1979-05-27T07", "1979-05-27T07:", "1979-05-27T7:32", "1979-05-27T07:3", "1979-05-27T07:32:", "1979-05-27T07:32:0", "1979-05-27T07:32:00.", "1979-05-27T07:32:00.Z", "1979-05-27T07:32:00+", "1979-05-27T07:32:00+07", "1979-05-27T07:32:00+0700", "1979-05-27T07:32:00+07:0", "1979-05-27T07:32:00+24:00", "1979-05-27T07:32:00+07:60", "1979-05-27T07:32:00Z ", "1979-05-27  07:32", "1979-05-27_07:32", "1979-05-27Z", "07:32Z", "07:32:00+01:00", "7:32", "07:32:000", "24:00", "00:60", "00:00:61", "-1979-05-27", "+1979-05-27", "1979-05-27T07:32:00,5", "1979-05-27T07:32.5"] {
+        assert moment(text) == "-"
+    }
+}
+
+/// The calendar as RFC 3339 gives it in its appendix C.
+priv fn days_in(year: u64, month: u64) -> u64 {
+    let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0)
+    if month == 2 { return if leap { 29 } else { 28 } }
+    if month == 4 || month == 6 || month == 9 || month == 11 { 30 } else { 31 }
+}
+
+test "a date is a day of the calendar" {
+    for year in [0u64, 4, 100, 400, 1900, 1999, 2000, 2023, 2024, 2100, 9999] {
+        for month in 0..14u64 {
+            for day in 0..33u64 {
+                let text = "${padded(year, 4)}-${padded(month, 2)}-${padded(day, 2)}"
+                let real = month >= 1 && month <= 12 && day >= 1 && day <= days_in(year, month)
+                assert moment(text) == (if real { text.clone() } else { "-" })
+            }
+        }
+    }
+}
+
+test "a time is a time of the day, or a leap second" {
+    for hour in [0u64, 9, 10, 23, 24, 99] {
+        for minute in [0u64, 9, 59, 60, 99] {
+            for second in [0u64, 9, 59, 60, 61, 99] {
+                let text = "${padded(hour, 2)}:${padded(minute, 2)}:${padded(second, 2)}"
+                assert moment(text) == (if hour < 24 && minute < 60 && second <= 60 { text.clone() } else { "-" })
+            }
+        }
+    }
+}
+
+test "a leap second is shown as 60 and given as 59" {
+    assert moment("1990-12-31T23:59:60Z") == "1990-12-31T23:59:60Z"
+    assert moment("1991-01-01T00:59:60.25+01:00") == "1991-01-01T00:59:60.25+01:00"
+    assert moment("1990-12-31T15:59:60-08:00") == "1990-12-31T15:59:60-08:00"
+    assert moment("2024-02-29T23:59:60Z") == "2024-02-29T23:59:60Z"
+    assert moment("2023-02-28T23:59:60Z") == "2023-02-28T23:59:60Z"
+    let .Some(value) = DateTime.parse("23:59:60.25") else { fail std.NotFound {} }
+    let .Some(time) = value.time() else { fail std.NotFound {} }
+    assert "$time" == "23:59:59.25"
+}
+
+test "leap seconds must end a UTC month per RFC 3339 section 5.7" {
+    for good in [
+        "2024-01-01T23:58:60",
+        "2024-01-01T00:00:60",
+        "2023-12-31T00:00:60",
+        "2023-12-31T23:59:60",
+        "2024-01-01T23:58:60+23:59",
+        "2023-12-31T00:00:60-23:59",
+    ] {
+        assert moment(good) != "-"
+        assert (try parse("a = ${good}")).is_ok()
+    }
+    for bad in [
+        "1970-01-01T00:00:60Z",
+        "1990-12-31T23:59:60.25+01:00",
+        "2024-01-01T23:58:60Z",
+        "2024-02-28T23:59:60Z",
+        "2024-01-01T23:59:60",
+        "2024-01-01 23:59:60.5",
+        "2024-07-01t23:59:60",
+        "0000-04-01 23:59:60.5",
+        "2024-01-02T00:00:60",
+    ] {
+        assert moment(bad) == "-"
+        assert (try parse("a = ${bad}")) is .Err(Error { kind: .BadDateTime, offset: 4, .. })
+    }
+}
+
+test "digits after the ninth are cut off, not rounded" {
+    assert moment("00:00:00.1234567899") == "00:00:00.123456789"
+    assert moment("00:00:00.${std.text.repeat("9", 100)}") == "00:00:00.999999999"
+    assert moment("00:00:00.000") == "00:00:00"
+    assert moment("00:00:00.120") == "00:00:00.12"
+}
+
+test "the parts of a date or time" {
+    let parts: Vec<str> = []
+    for text in ["2024-02-29", "07:32", "2024-02-29T07:32", "2024-02-29T07:32-01:30"] {
+        let .Some(d) = DateTime.parse(text) else { continue }
+        let date = if d.date() is .Some(date) { "$date" } else { "-" }
+        let time = if d.time() is .Some(time) { "$time" } else { "-" }
+        let offset = if d.offset() is .Some(minutes) { "$minutes" } else { "-" }
+        parts.push("$date $time $offset")
+    }
+    assert parts == ["2024-02-29 - -", "- 07:32:00 -", "2024-02-29 07:32:00 -", "2024-02-29 07:32:00 -90"]
+}
+
+test "a date ends where no time follows" {
+    for (text, raw, shown) in [
+        ("d = 2024-02-29 # 07:32", "2024-02-29", "2024-02-29"), ("d = 2024-02-29 07:32 # x", "2024-02-29 07:32", "2024-02-29T07:32:00"),
+        ("d = 2024-02-29\t", "2024-02-29", "2024-02-29"), ("d = 2024-02-29T07:32:00.5Z\r\n", "2024-02-29T07:32:00.5Z", "2024-02-29T07:32:00.5Z"),
+    ] {
+        let doc = parse(text)?
+        let .Some(n) = doc.root().get("d") else { fail std.NotFound {} }
+        assert std.bytes.eq(n.raw(), raw)
+        assert (if n.as_datetime() is .Some(d) { "$d" == shown } else { false })
+    }
+    for text in ["d = 2024-02-29  07:32", "d = 2024-02-29T07:32 Z", "d = 07:32 Z", "d = 2024-02-29T07:32:00Z1", "d = 2024-02-29x"] {
+        assert (try parse(text)).is_err()
+    }
+}

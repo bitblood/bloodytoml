@@ -1,0 +1,410 @@
+/// Texts that must be refused. Each breaks exactly one rule of the specification, in a known place.
+namespace bloodytoml_rules
+
+/// The rule that a text breaks. [[Fault.sentence]] quotes it.
+@derive(Copy, Eq, Show)
+priv enum Fault {
+    DuplicateKey
+    TableTwice
+    HeaderIntoDotted
+    DottedIntoHeader
+    ThroughValue
+    ListOverArray
+    ListAgainstTable
+    ClosedInline
+    NoNumber
+    NumberTooLarge
+    NoDate
+    NoEscape
+    ControlInString
+    ControlOutside
+    BreakInString
+    NoValue
+    NoKey
+    NoEquals
+    MoreOnLine
+    NoHeader
+    NoArray
+    NoInlineTable
+    Unclosed
+    TooNew
+    NotUtf8
+    MarkInside
+}
+
+priv const FAULTS: [Fault; 26] = [
+    .DuplicateKey, .TableTwice, .HeaderIntoDotted, .DottedIntoHeader, .ThroughValue, .ListOverArray,
+    .ListAgainstTable, .ClosedInline, .NoNumber, .NumberTooLarge, .NoDate, .NoEscape,
+    .ControlInString, .ControlOutside, .BreakInString, .NoValue, .NoKey, .NoEquals, .MoreOnLine,
+    .NoHeader, .NoArray, .NoInlineTable, .Unclosed, .TooNew, .NotUtf8, .MarkInside,
+]
+
+priv fn sentence(fault: Fault) -> str {
+    match fault {
+        .DuplicateKey => "Defining a key multiple times is invalid."
+        .TableTwice => "Like keys, you cannot define a table more than once. Doing so is invalid."
+        .HeaderIntoDotted => "Since tables cannot be defined more than once, redefining such tables using a [table] header is not allowed."
+        .DottedIntoHeader => "Likewise, using dotted keys to redefine tables already defined in [table] form is not allowed."
+        .ThroughValue => "As long as a key hasn't been directly defined, you may still write to it and to names within it."
+        .ListOverArray => "Attempting to append to a statically defined array, even if that array is empty, must produce an error at parse time."
+        .ListAgainstTable => "Attempting to define a normal table with the same name as an already established array must produce an error at parse time. Attempting to redefine a normal table as an array must likewise produce a parse-time error."
+        .ClosedInline => "Inline tables are fully self-contained and define all keys and sub-tables within them. Keys and sub-tables cannot be added outside the braces."
+        .NoNumber => "Leading zeros are not allowed. Each underscore must be surrounded by at least one digit on each side. The decimal point, if used, must be surrounded by at least one digit on each side."
+        .NumberTooLarge => "If an integer cannot be represented losslessly, an error must be thrown."
+        .NoDate => "To unambiguously represent a specific instant in time, you may use an RFC 3339 formatted date-time with offset."
+        .NoEscape => "All other escape sequences not listed above are reserved; if they are used, TOML should produce an error."
+        .ControlInString => "Any Unicode character may be used except those that must be escaped: quotation mark, backslash, and the control characters other than tab."
+        .ControlOutside => "Control characters other than tab (U+0000 to U+0008, U+000A to U+001F, U+007F) are not permitted in comments."
+        .BreakInString => "Like basic strings, they must appear on a single line."
+        .NoValue => "Unspecified values are invalid."
+        .NoKey => "A bare key must be non-empty."
+        .NoEquals => "The key, equals sign, and value must be on the same line."
+        .MoreOnLine => "There must be a newline (or EOF) after a key/value pair."
+        .NoHeader => "Tables are defined by headers, with square brackets on a line by themselves."
+        .NoArray => "Elements are separated by commas."
+        .NoInlineTable => "Within the braces, zero or more comma-separated key/value pairs may appear."
+        .Unclosed => "The grammar wants every quote, bracket and brace to be closed."
+        .TooNew => "Allowed since TOML 1.1.0 only."
+        .NotUtf8 => "A TOML file must be a valid UTF-8 encoded Unicode document."
+        .MarkInside => "The grammar has no byte order mark outside of strings and comments."
+    }
+}
+
+/// Whether an error of this kind names the rule. Where two names are as good as each other, both do.
+priv fn names_fault(fault: Fault, kind: bloodytoml.ErrorKind) -> bool {
+    let taken = kind is .DuplicateKey { .. } | .TableTwice { .. } | .NotATable { .. }
+    match fault {
+        .DuplicateKey => kind is .DuplicateKey { .. }
+        .TableTwice | .HeaderIntoDotted | .DottedIntoHeader => kind is .TableTwice { .. }
+        .ThroughValue => kind is .NotATable { .. }
+        .ListOverArray | .ListAgainstTable | .ClosedInline => taken
+        .NoNumber => kind == .BadNumber || kind == .Expected { what: .Value }
+        .NumberTooLarge => kind == .NumberTooLarge
+        .NoDate => kind == .BadDateTime || kind == .BadNumber
+        .NoEscape => kind == .BadEscape
+        .ControlInString | .ControlOutside => kind == .ControlCharacter
+        .BreakInString => kind == .UnclosedString
+        .NoValue => kind == .Expected { what: .Value } || kind == .BadNumber
+        .NoKey => kind == .Expected { what: .Key } || kind == .Expected { what: .Equals }
+        .NoEquals => kind == .Expected { what: .Equals }
+        .MoreOnLine => kind == .Expected { what: .EndOfLine }
+        .NoHeader => kind is .Expected { what: .ClosingBracket | .Key | .EndOfLine }
+        .NoArray => kind is .Expected { what: .CommaOrBracket | .Value }
+        .NoInlineTable => kind is .Expected { what: .CommaOrBrace | .Key | .Equals | .Value }
+        .Unclosed => kind == .UnclosedString || kind == .UnclosedArray || kind == .UnclosedTable
+        .TooNew => kind == .NeedsNewerSpec
+        .NotUtf8 => kind == .NotUtf8
+        .MarkInside => kind is .Expected { what: .Key | .Equals }
+    }
+}
+
+/// A text with one fault.
+priv struct Wrong {
+    priv spec: bloodytoml.Spec
+    priv fault: Fault
+    priv text: Vec<u8>
+    /// The line that breaks the rule. The error has to be in it.
+    priv zone: bloodytoml.Span
+    /// Where the key or the table stood first, when the error has to tell.
+    priv first_line: Option<u64> = .None
+}
+
+/// Lines that break a rule by themselves. In some, `V` is a place for a value that may stand anywhere,
+/// see [[draw_place]]. Only the last line is wrong.
+priv fn wrong_lines(fault: Fault, spec: bloodytoml.Spec) -> Vec<str> {
+    match fault {
+        .DuplicateKey => [
+            "wrong = 1\nwrong = 1", "wrong = 1\n\"wrong\" = 2", "wrong.a = 1\nwrong = 2",
+            "wrong.a.b = 1\nwrong.a = 2", "'wrong'.a = 1\n\"wr\\u006Fng\" . a = 2",
+            "[wrong]\na = 1\nb = 2\na = 3", "[wrong.a]\n[wrong]\na = 1", "[[wrong.a]]\n[wrong]\na = 1",
+            "V {a = 1, a = 2}", "V {a = 1, b = 2, \"a\" = 3}", "V {a.b = 1, a = 2}", "V {a = {b = 1, b = 2}}",
+        ]
+        .TableTwice => [
+            "[wrong]\n[wrong]", "[wrong]\n[other-wrong]\n[ 'wrong' ]", "[wrong.a]\n[wrong]\n[wrong]",
+            "[[wrong]]\n[wrong.a]\n[wrong.a]", "[wrong.a.b]\n[wrong.a]\nc = 1\n[wrong.a.b]",
+        ]
+        .HeaderIntoDotted => [
+            "[wrong]\na.b = 1\n[wrong.a]", "[wrong]\na.b.c = 1\n[wrong.a.b]", "[wrong]\na.b.c = 1\n[wrong.a]",
+            "[wrong.a.b]\n[wrong]\na.c = 1\n[wrong.a]", "[[wrong]]\na.b = 1\n[wrong.a]",
+        ]
+        .DottedIntoHeader => [
+            "[wrong.a.b]\nz = 9\n[wrong]\na.b.t = 1", "[wrong.a]\n[wrong]\na.b = 1",
+            "[wrong.a.b.c]\nz = 9\n[wrong]\na.b.c.k.t = 1",
+        ]
+        .ThroughValue => [
+            "wrong = 1\nwrong.a = 2", "wrong = \"a\"\nwrong.a.b = 2", "wrong = [1]\nwrong.a = 2",
+            "[wrong]\na = 1\n[wrong.a]", "[wrong]\na = 1\n[wrong.a.b]", "[wrong]\na = [{b = 1}]\n[wrong.a.c]",
+            "[wrong]\na.b = 1979-05-27\n[[wrong.a.b.c]]", "[wrong]\na = 1\n[[wrong.a]]", "V {a = 1, a.b = 2}",
+            "V {a = [], a.b = 2}", "[[wrong.a]]\n[wrong]\na.b = 1",
+        ]
+        .ListOverArray => [
+            "[wrong]\na = []\n[[wrong.a]]", "[wrong]\na = [{}]\n[[wrong.a]]", "[wrong]\na = [1]\n[[wrong.a.b]]",
+        ]
+        .ListAgainstTable => [
+            "[[wrong]]\n[wrong]", "[wrong]\n[[wrong]]", "[wrong.a]\n[[wrong]]", "[[wrong]]\n[wrong.a]\n[[wrong.a]]",
+            "[[wrong]]\n[[wrong.a]]\n[wrong.a]", "[wrong]\na.b = 1\n[[wrong.a]]",
+        ]
+        .ClosedInline => [
+            "wrong = {a = 1}\nwrong.b = 2", "[wrong]\na = {b = 1}\n[wrong.a]", "[wrong]\na = {}\n[wrong.a.b]",
+            "[wrong]\na = {b = {}}\na.b.c = 1", "V {a = {b = 1}, a.c = 2}", "[wrong]\na = {}\n[[wrong.a]]",
+        ]
+        .NoNumber => [
+            "V 01", "V +01", "V -01", "V 00", "V 0_0", "V 1__0", "V _1", "V 1_", "V +_1", "V 0x", "V 0b", "V 0o",
+            "V 0X1", "V 0B1", "V 0O7", "V +0x1", "V -0b1", "V 0xG", "V 0b2", "V 0o8", "V 0x_1", "V 0x1_", "V 0x1__2",
+            "V 1.", "V .5", "V +.5", "V 1.e5", "V 1._5", "V 1_.5", "V 1.5_", "V 1e", "V 1e+", "V 1e_5", "V 1e5_",
+            "V 1e5.5", "V 1.5.5", "V 1e5e5", "V 03.14", "V --1", "V +-1", "V 1+1", "V +", "V -", "V Inf", "V +Inf",
+            "V infinity", "V NaN", "V +nan1", "V inf_", "V 1a", "V 0x1.5", "V 1f", "V 0xffz",
+        ]
+        .NumberTooLarge => [
+            "V 9223372036854775808", "V -9223372036854775809", "V +9_223_372_036_854_775_808",
+            "V 0x8000000000000000", "V 0xFFFF_FFFF_FFFF_FFFF", "V 0x1_0000_0000_0000_0000",
+            "V 0o1000000000000000000000", "V 0o2000000000000000000000", "V 99999999999999999999999999999999",
+            "V 0b1000000000000000000000000000000000000000000000000000000000000000",
+            "V 18446744073709551616", "V -18446744073709551615",
+        ]
+        .NoDate => {
+            let all = [
+                "V 2021-02-29", "V 1900-02-29", "V 2021-00-10", "V 2021-13-01", "V 2021-01-00", "V 2021-01-32",
+                "V 2021-04-31", "V 2021-1-01", "V 2021-01-1", "V 21-01-01", "V 20210-01-01", "V 2021-01-01T",
+                "V 2021-01-01T07", "V 2021-01-01T24:00:00", "V 2021-01-01T23:60:00", "V 2021-01-01T23:59:61",
+                "V 2021-01-01T7:32:00", "V 2021-01-01 7:32:00", "V 2021-01-01T07:32:0", "V 2021-01-01T07:32:00.", "V 2021-01-01T07:32:00.Z",
+                "V 2021-01-01T07:32:00+24:00", "V 2021-01-01T07:32:00+01:60", "V 2021-01-01T07:32:00+0100",
+                "V 2021-01-01T07:32:00+01", "V 2021-01-01T07:32:00Z1", "V 2021-01-01Z", "V 2021-01-01+01:00",
+                "V 07:32:00Z", "V 07:32:00+01:00", "V 24:00:00", "V 07:60:00", "V 07:32:61", "V 07:32:", "V 07:",
+                "V 07:32:00.", "V 07-32-00",
+            ]
+            if spec == .V1_1 { all.append_move(["V 07:3", "V 07:32.5", "V 2021-01-01T07:32.5Z"]) }
+            all
+        }
+        .NoEscape => {
+            let all = [
+                "V \"\\q\"", "V \"\\ \"", "V \"\\'\"", "V \"\\/\"", "V \"\\a\"", "V \"\\0\"", "V \"\\N\"", "V \"\\X41\"",
+                "V \"\\u12\"", "V \"\\u123G\"", "V \"\\uD800\"", "V \"\\uDFFF\"", "V \"\\U0000D800\"", "V \"\\U00110000\"",
+                "V \"\\UFFFFFFFF\"", "V \"\\U0001F60\"", "V \"\\u+123\"", "V \"\"\"\\ a\"\"\"", "V \"\"\"\\\t\\q\"\"\"",
+                "\"\\q\" = 1", "\"wrong\\uD83D\\uDE00\" = 1", "[\"\\z\"]", "wrong.\"\\u00\" = 1", "V \"\"\"a\n\\1\"\"\"",
+            ]
+            // A bad `\x` is only a bad escape where there are good ones.
+            if spec == .V1_1 { all.append_move(["V \"\\x4\"", "V \"\\xG1\"", "V \"\\x\"", "V \"\"\"\\x-1\"\"\""]) }
+            all
+        }
+        .BreakInString => [
+            "V \"wrong\nwrong\"", "V 'wrong\nwrong'", "V \"wrong\r\n\"", "V '\n'", "\"wrong\nwrong\" = 1", "V \"\\\"\n\"",
+        ]
+        .NoValue => [
+            "wrong =", "wrong = # none", "wrong = \"a\"\nwrong-2 =", "wrong = ]", "wrong = }", "wrong = =", "wrong = ,",
+            "wrong =\n1", "V tru", "V True", "V TRUE", "V falsey", "V true1", "V yes", "V null", "V nil", "V wrong",
+            "V é", "V @", "V /1/", "wrong = [,]", "wrong = [1,,2]", "wrong = {a = }", "wrong = {a = , b = 1}",
+        ]
+        .NoKey => [
+            "= 1", " = 1", ".wrong = 1", "wrong. = 1", "wrong..a = 1", "wrong.a. = 1", "[]", "[ ]", "[[]]", "[wrong.]",
+            "[.wrong]", "[wrong..a]", "[[wrong.]]", "V {= 1}", "V {a. = 1}", "é = 1", "wr$$ng = 1", "wr/ng = 1",
+            "\"\"\"wrong\"\"\" = 1", "'''wrong''' = 1", "wrong.\"\"\"a\"\"\" = 1", "{wrong = 1}", ",", "wr:ng = 1",
+            "wrong\u{A0}= 1", "[é]", "V {,}", "V {a = 1,, b = 2}", "V {,a = 1}", "(wrong) = 1",
+        ]
+        .NoEquals => [
+            "wrong", "wrong 1", "wrong : 1", "wrong.a", "\"wrong\" \"a\" = 1", "wrong a = 1", "wrong\n= 1", "wrong # = 1",
+            "'wrong'", "V {a}", "V {a 1}", "V {a = 1, b}", "wrong; = 1", "wrong[0] = 1",
+        ]
+        .MoreOnLine => [
+            "wrong = 1 other = 2", "wrong = 1 2", "wrong = \"a\" \"b\"", "wrong = \"a\"b", "wrong = [] []", "wrong = {} {}",
+            "[wrong] a = 1", "[wrong] [other]", "[[wrong]] a = 1", "wrong = 1,", "wrong = true true", "wrong = '''a''''''",
+            "wrong = \"\"\"a\"\"\"\"\"\"", "wrong = '''''''''", "wrong = [1]]", "wrong = {}}",
+            "wrong = \"a\" = 1", "wrong = 1;", "wrong = [1], [2]",
+        ]
+        .NoHeader => [
+            "[wrong", "[wrong # a", "[wrong\n]", "[\nwrong]", "[[wrong]", "[[wrong] ]", "[wrong]]", "[ [wrong]]", "[wrong a]",
+            "[wrong = 1]", "[[wrong]]]", "[[wrong\n]]", "[wrong}", "[\"wrong\"a]", "[wrong,a]", "[wr+ng]",
+        ]
+        .NoArray => [
+            "V [1 2]", "V [1, 2 3]", "V [[1] [2]]", "V [,]", "V [1,,2]", "V [,1]", "V [1 = 2]", "V [1; 2]", "V [{} {}]",
+            "V [\"a\" \"b\"]", "V [1\n2]", "V [a = 1]", "V [1, 2,, ]", "V [1}",
+        ]
+        .NoInlineTable => [
+            "V {a = 1 b = 2}", "V {a}", "V {a = 1; b = 2}", "V {a = 1]", "V {1}", "V {a = {b = 1 c = 2}}", "V {a : 1}",
+            "V {a = 1,, }", "V {[a]}", "V {a = 1 = 2}", "V {\"a\"}",
+        ]
+        .TooNew => [
+            "V {a = 1,}", "V {a = 1 , }", "V {\na = 1}", "V {a = 1\n}", "V { # c\na = 1}", "V {a = 1,\nb = 2}", "V {\n}",
+            "V {a = 1 # c\n, b = 2}", "V \"\\e\"", "V \"\\x41\"", "V \"\"\"a\\e\"\"\"", "V \"\"\"\\xFF\"\"\"", "\"\\x77rong\" = 1",
+            "[\"\\e\"]", "V 07:32", "V 1979-05-27T07:32", "V 1979-05-27 07:32Z", "V 1979-05-27t07:32-07:00", "V 23:59",
+        ]
+        .MarkInside => ["\u{FEFF}wrong = 1", "\u{FEFF}[wrong]", "\u{FEFF}", "wrong\u{FEFF} = 1", "[\u{FEFF}wrong]", "\u{FEFF}# a"]
+        .ControlInString | .ControlOutside | .Unclosed | .NotUtf8 => []
+    }
+}
+
+/// Puts a value into a line: alone, or somewhere in an array or an inline table.
+priv fn draw_place(mut t: std.Tape, value: str) -> str {
+    let places: [str; 9] = [
+        "wrong = V", "wrong = V # why", "wrong.a = V", "wrong = [V]", "wrong = [1, V, 2]", "wrong = [\n  V\n]",
+        "wrong = {a = V}", "wrong = {a = 1, b.c = V, d = 2}", "wrong = [{a = [[V]]}]",
+    ]
+    // Only a line of its own can end before it should.
+    let last = if value.contains("\n") { 3 } else { 9 }
+    let place: view str = places[t.pick(last)]
+    let at = std.text.find(place, "V") ?? 0
+    "${place[0..at]}${value}${place[at + 1..]}"
+}
+
+/// Draws a text that breaks one rule. The rest of it is right.
+priv fn draw_wrong(mut t: std.Tape, spec: bloodytoml.Spec, size: u64) -> Wrong {
+    let fault = FAULTS[t.pick(FAULTS.len())]
+    while fault == .TooNew && spec == .V1_1 { fault = FAULTS[t.pick(FAULTS.len())] }
+    let made = make(mut t, spec, size)
+    // Half of these use a name that the text already has.
+    if fault.needs_names() && t.bool() { if name_twice(mut t, made, fault) is .Some(wrong) { return wrong.clone() } }
+    match fault {
+        .NotUtf8 => {
+            let bytes: Vec<u8> = match t.pick(8) {
+                0 => [0x80]
+                1 => [0xFF]
+                2 => [0xC3]
+                3 => [0xC0, 0x80]
+                4 => [0xED, 0xA0, 0x80]
+                5 => [0xF4, 0x90, 0x80, 0x80]
+                6 => [0xF0, 0x9F, 0x98]
+                _ => [0xE0, 0x9F, 0xBF]
+            }
+            let at = std.text.floor_char_boundary(made.text, t.pick(made.text.len() + 1))
+            let zone = bloodytoml.Span { start: at, end: at + bytes.len() }
+            Wrong { spec: spec, fault: fault, text: joined(made.text[0..at], bytes, made.text[at..]), zone: zone }
+        }
+        .Unclosed => at_the_end(made, fault, draw_unclosed(mut t))
+        .ControlInString | .ControlOutside => put_in(mut t, made, fault, draw_control(mut t, fault))
+        _ => {
+            let lines = wrong_lines(fault, spec)
+            let line = lines[t.pick(lines.len())].clone()
+            if line.starts_with("V ") { line = draw_place(mut t, line[2..]) }
+            put_in(mut t, made, fault, line)
+        }
+    }
+}
+
+priv fn Fault.needs_names(fault: Fault) -> bool {
+    match fault {
+        .DuplicateKey | .TableTwice | .HeaderIntoDotted | .DottedIntoHeader | .ThroughValue | .ListOverArray
+            | .ListAgainstTable | .ClosedInline => true
+        _ => false
+    }
+}
+
+/// A control character where no escape helps: in a string, a comment or between tokens.
+priv fn draw_control(mut t: std.Tape, fault: Fault) -> str {
+    let controls: [u32; 9] = [0, 1, 7, 8, 11, 12, 13, 31, 127]
+    let c = std.text.from_scalar(controls[t.pick(9)])
+    let inside: [str; 6] = ["V \"aCb\"", "V 'aCb'", "V \"\"\"a\nCb\"\"\"", "V '''aC'''", "\"aCb\" = 1", "V \"aaaaaaaaaaaaaaaaaaaaaaaaaC\""]
+    let outside: [str; 5] = ["# aCb", "wrong = 1 # C.", "wrong = [ # C.\n]", "#C.", "# aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaC."]
+    if fault == .ControlOutside { return outside[t.pick(5)].replace("C", c) }
+    let line = inside[t.pick(6)].replace("C", c)
+    if line.starts_with("V ") { draw_place(mut t, line[2..]) } else { line }
+}
+
+/// Something that starts and never ends. After it there is nothing more.
+priv fn draw_unclosed(mut t: std.Tape) -> str {
+    let lines: [str; 16] = [
+        "wrong = \"a", "wrong = 'a", "wrong = \"\"\"a", "wrong = \"\"\"a\n\"\"", "wrong = '''a", "wrong = '''\na''",
+        "wrong = [", "wrong = [1", "wrong = [1,", "wrong = [[1], [2]", "wrong = [ # ]\n", "wrong = {", "wrong = {a = 1",
+        "wrong = {a = 1,", "wrong = [{a = 1", "wrong = \"",
+    ]
+    lines[t.pick(16)].clone()
+}
+
+/// Puts lines into the text where a line may start. Only the last of them breaks the rule.
+priv fn put_in(mut t: std.Tape, made: Made, fault: Fault, lines: str) -> Wrong {
+    let place = made.lines.len()
+    if !made.lines.is_empty() && t.pick(4) > 0 { place = t.pick(made.lines.len()) }
+    // A mark at the very start would be right.
+    if place == made.lines.len() || (fault == .MarkInside && made.lines[place] == 0) { return at_the_end(made, fault, lines) }
+    let at = made.lines[place]
+    let text = joined(made.text[0..at], lines, "\n")
+    let zone = bloodytoml.Span { start: at, end: text.len() }
+    text.push_bytes(made.text[at..])
+    Wrong { spec: made.spec, fault: fault, text: text, zone: zone }
+}
+
+/// Adds lines after everything else.
+priv fn at_the_end(made: Made, fault: Fault, lines: str) -> Wrong {
+    let text: Vec<u8> = []
+    text.push_bytes(made.text)
+    // Even an empty text gets a line, so that a byte order mark never is the first thing in it.
+    text.push('\n')
+    let start = text.len()
+    text.push_bytes(lines)
+    Wrong { spec: made.spec, fault: fault, text: text, zone: bloodytoml.Span { start: start, end: start + lines.len() } }
+}
+
+/// Breaks a rule with a name that the text already gave. Nothing when there is no such name.
+priv fn name_twice(mut t: std.Tape, made: Made, fault: Fault) -> Option<Wrong> {
+    let fitting: Vec<(u64, str)> = []
+    for id in 1..made.tree.len() {
+        let item: view Item = made.tree[id]
+        if item.key.is_none() { continue }
+        // The last table can still be written to.
+        if item.parent == made.last_table && wrong_pair(item, fault) is .Some(line) { fitting.push((id, line)) }
+        if can_name(made.tree, id) && wrong_header(item, fault) is .Some(line) { fitting.push((id, line)) }
+    }
+    if fitting.is_empty() { return .None }
+    let (id, line) = fitting[t.pick(fitting.len())].clone()
+    let name = if line.contains("K") { spell_key(mut t, made.tree[id].key ?? "", .V1_0).text } else { spell_name(mut t, made.tree, id) }
+    let mark = if line.contains("K") { "K" } else { "N" }
+    let at = std.text.find(line, mark) ?? 0
+    let wrong = at_the_end(made, fault, "${line[0..at]}${name}${line[at + 1..]}")
+    wrong.first_line = .Some(place_of(made.text, made.tree[id].span.start).line)
+    .Some(wrong)
+}
+
+/// A line that breaks the rule with the key `K` of this value. Nothing when it would be right.
+priv fn wrong_pair(item: Item, fault: Fault) -> Option<str> {
+    let table = item.kind == .Table
+    match fault {
+        .DuplicateKey => .Some("K = 1")
+        .DottedIntoHeader => if table && item.style == .Header { .Some("K.wrong = 1") } else { .None }
+        .ThroughValue => if table { .None } else { .Some("K.wrong = 1") }
+        .ClosedInline => if table && item.style == .Inline { .Some("K.wrong = 1") } else { .None }
+        _ => .None
+    }
+}
+
+/// A header that breaks the rule with the full name `N` of this value. Nothing when it would be right.
+priv fn wrong_header(item: Item, fault: Fault) -> Option<str> {
+    let table = item.kind == .Table
+    let list = item.kind == .Array && item.style == .Header
+    let closed = item.style == .Inline
+    match fault {
+        .TableTwice => if table && item.style == .Header { .Some("[N]") } else { .None }
+        .HeaderIntoDotted => if table && item.style == .Dotted { .Some("[N]") } else { .None }
+        .ThroughValue => if table || list { .None } else { .Some("[N.wrong]") }
+        .ListOverArray => if !table && closed { .Some("[[N]]") } else { .None }
+        .ListAgainstTable => if table { .Some("[[N]]") } else if list { .Some("[N]") } else { .None }
+        .ClosedInline => if table && closed { .Some("[N.wrong]") } else { .None }
+        _ => .None
+    }
+}
+
+/// Whether a header can name this value: nothing around it is closed, and every array of tables on
+/// the way leads to its last element.
+priv fn can_name(tree: Vec<Item>, id: u64) -> bool {
+    let at = id
+    while at != 0 {
+        let up = tree[at].parent
+        if tree[up].style == .Inline { return false }
+        let last = tree[up].children.len() - 1
+        if tree[up].kind == .Array && tree[up].children[last] != at { return false }
+        at = up
+    }
+    true
+}
+
+/// The name of a value as a header writes it.
+priv fn spell_name(mut t: std.Tape, tree: Vec<Item>, id: u64) -> str {
+    let out = ""
+    let at = id
+    while at != 0 {
+        if tree[at].key is .Some(key) {
+            let part = spell_key(mut t, key, .V1_0).text
+            out = if out.is_empty() { part } else { "${part}.${out}" }
+        }
+        at = tree[at].parent
+    }
+    out
+}

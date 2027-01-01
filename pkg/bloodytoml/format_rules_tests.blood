@@ -1,0 +1,48 @@
+/// Rule 7 with random texts: `format` keeps every value and every comment, and a second time changes
+/// nothing more.
+namespace bloodytoml
+
+/// The comments without the blanks at their end, which `format` takes away.
+priv fn bare_comments(text: str) -> Vec<str> {
+    let found: Vec<str> = []
+    for (_, note) in comments_in(text) { found.push(note.trim()) }
+    found
+}
+
+priv fn sorted_texts(texts: Vec<str>) -> Vec<str> {
+    let sorted = texts.clone()
+    sorted.sort()
+    sorted
+}
+
+test "format keeps values, comments and their order in random texts" (seed: u64) {
+    let s = sampler(seed)
+    let spec: Spec = if sample_pick(mut s, 4) == 0 { .V1_0 } else { .V1_1 }
+    let text = sample_text(mut s, 14, Options { spec: spec })
+    let widths: [u64] = [0, 12, 30, 100]
+    let options = FormatOptions {
+        width: widths[sample_pick(mut s, 4)],
+        indent: sample_pick(mut s, 5),
+        sort_keys: sample_pick(mut s, 3) == 0,
+        spec: spec,
+    }
+    let once = format(text, options)?
+    let story = "$options\n--- before\n$text\n--- once\n$once\n"
+    let again = try format(once, options)
+    let fault = match again {
+        .Err(e) => "refused the second time: $e $story"
+        .Ok(twice) => if twice == once { "" } else { "changed again $story--- twice\n$twice" }
+    }
+    assert fault == ""
+    let (old, new) = (parse(text, spec: spec)?, parse(once, spec: spec)?)
+    let (a, b) = (raw_leaves(old, .None), raw_leaves(new, .None))
+    let (c, d) = (bare_comments(text), bare_comments(once))
+    let kept = if options.sort_keys {
+        // Only the order may be another one.
+        same_in_any_order(model_of(old.root()), model_of(new.root())) && sorted_texts(a) == sorted_texts(b) && sorted_texts(c) == sorted_texts(d)
+    } else {
+        holds(new.root(), model_of(old.root())) && a == b && c == d
+    }
+    let loss = if kept { "" } else { "lost something $story" }
+    assert loss == ""
+}

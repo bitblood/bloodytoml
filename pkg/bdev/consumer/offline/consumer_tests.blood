@@ -1,0 +1,51 @@
+namespace bloodytoml_offline_consumer
+
+@derive(std.Json, Eq, Show)
+priv struct ServiceConfig {
+    pub host: str
+    pub port: u64
+    pub tls: bool
+}
+
+test "standalone consumer parses, queries, decodes, edits, formats, and emits" {
+    let raw = "# Listen address\n[server]\nhost = \"127.0.0.1\"\nport = 8080\ntls = true\n"
+
+    let doc = bloodytoml.parse(raw)?
+    assert doc.root().need_str("server.host")? == "127.0.0.1"
+    assert doc.root().need_u64("server.port")? == 8080
+    assert doc.root().bool_or("server.tls", false)?
+    assert doc.root().find("server.missing")?.is_none()
+
+    let cfg: ServiceConfig = doc.root().need_table("server")?.decode<ServiceConfig>()?
+    assert cfg == ServiceConfig { host: "127.0.0.1", port: 8080, tls: true }
+
+    let encoded = bloodytoml.encode(cfg)?
+    assert bloodytoml.decode<ServiceConfig>(encoded)? == cfg
+
+    let editor = bloodytoml.Editor.open(raw)?
+    editor.set("server.port", .Int { value: 9090 })?
+    let edited = editor.text()
+    assert edited.contains("# Listen address")
+    assert edited.contains("port = 9090")
+
+    let formatted = bloodytoml.format(edited)?
+    assert bloodytoml.format(formatted)? == formatted
+
+    let emitted = doc.emit()
+    assert bloodytoml.parse(emitted, bloodytoml.Options { spec: .V1_0 })?.to_table() == doc.to_table()
+}
+
+test "standalone consumer enforces strict TOML 1.0 and reports typed errors" {
+    let v11 = "point = { x = 1, y = 2, }\n"
+    let _ = bloodytoml.parse(v11)?
+
+    let res: Result<bloodytoml.Doc, bloodytoml.Error> = try bloodytoml.parse(
+        v11,
+        bloodytoml.Options { spec: .V1_0 },
+    )
+    let .Err(err) = res else {
+        assert false
+        return
+    }
+    assert err.kind == .NeedsNewerSpec
+}

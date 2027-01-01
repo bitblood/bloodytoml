@@ -1,0 +1,179 @@
+/// The rules of `DESIGN.md`. Each one answers nothing, or what broke.
+namespace bloodytoml_rules
+
+/// Rule 0: a text means what the maker meant, down to the place of every value.
+priv fn reads_as_made(r: Reader, way: Way, made: Made) -> Option<str> {
+    let doc = bloodytoml.Doc.new()
+    let scratch = bloodytoml.Scratch.new()
+    match ask(r, way, made.text, bloodytoml.Options { spec: made.spec }, mut doc, mut scratch) {
+        .Refused(e) => .Some("refuses a good text: ${e}")
+        .Read(tree) => first_difference(tree, made.tree)
+    }
+}
+
+priv fn first_difference(got: Vec<Item>, want: Vec<Item>) -> Option<str> {
+    for i in 0..std.num.min(got.len(), want.len()) {
+        if got[i] != want[i] { return .Some("node ${i} is ${got[i]}, not ${want[i]}") }
+    }
+    if got.len() != want.len() { return .Some("there are ${got.len()} nodes, not ${want.len()}") }
+    .None
+}
+
+/// Rule 0 for a wrong text: it is refused, for the rule it breaks, in the line that breaks it.
+priv fn refuses_wrong(r: Reader, way: Way, w: Wrong) -> Option<str> {
+    let doc = bloodytoml.Doc.new()
+    let scratch = bloodytoml.Scratch.new()
+    let why = match ask(r, way, w.text, bloodytoml.Options { spec: w.spec }, mut doc, mut scratch) {
+        .Read(_) => "reads a wrong text"
+        .Refused(e) => {
+            if !names_fault(w.fault, e.kind) {
+                "refuses it for another reason: ${e}"
+            } else if e.offset < w.zone.start || e.offset > w.zone.end {
+                "says it is at ${e.offset}, but it is in ${w.zone}"
+            } else if w.first_line is .Some(line) && line_in(e.kind) != .Some(line) {
+                "points to ${e.kind}, but the first one is on line ${line}"
+            } else {
+                return error_fits(e, w.text)
+            }
+        }
+    }
+    .Some("${w.fault}: ${why}. \"${sentence(w.fault)}\"")
+}
+
+priv fn line_in(kind: bloodytoml.ErrorKind) -> Option<u64> {
+    match kind {
+        .DuplicateKey { line } | .TableTwice { line } | .NotATable { line } => .Some(line)
+        _ => .None
+    }
+}
+
+/// Rule 1: any bytes give a document or an error. Every function of every node answers, and the
+/// place of an error is one in the text.
+priv fn takes_any_bytes(r: Reader, text: [u8], spec: bloodytoml.Spec) -> Option<str> {
+    let doc = bloodytoml.Doc.new()
+    let scratch = bloodytoml.Scratch.new()
+    if ask(r, .BytesInto, text, bloodytoml.Options { spec: spec }, mut doc, mut scratch) is .Refused(e) {
+        if doc.node_count() != 1 || !doc.is_empty() || !doc.raw().is_empty() || doc.root().len() != 0 {
+            return .Some("the document is not empty after an error")
+        }
+        return error_fits(e, text)
+    }
+    if doc.is_empty() != (doc.node_count() == 1) { return .Some("`is_empty` and `node_count` do not fit") }
+    if !std.bytes.eq(doc.raw(), text) { return .Some("`raw` of the document is not the text") }
+    let all = look(r, doc.root())
+    if doc.node_count() != all.len() { return .Some("there are ${all.len()} nodes, but it counts ${doc.node_count()}") }
+    fits(all, text)
+}
+
+/// Rule 2: every way of reading gives the same, whatever a document read before, and so does every
+/// `hash_seed`.
+priv fn reads_the_same_way(r: Reader, before: [u8], text: [u8], options: bloodytoml.Options) -> Option<str> {
+    let doc = bloodytoml.Doc.new()
+    let scratch = bloodytoml.Scratch.new()
+    let want = ask(r, .Bytes, text, options, mut doc, mut scratch)
+    for way in WAYS {
+        let used = bloodytoml.Doc.new()
+        let used_scratch = bloodytoml.Scratch.new()
+        let _ = read_as(.BytesInto, before, options, mut used, mut used_scratch)
+        let _ = read_as(.View, before, options, mut used, mut used_scratch)
+        let got = ask(r, way, text, options, mut used, mut used_scratch)
+        if got != want { return .Some("${way} gives ${got}, but Bytes ${want}") }
+    }
+    let seeded = ask(r, .Bytes, text, bloodytoml.Options { hash_seed: options.hash_seed + 1, ..options }, mut doc, mut scratch)
+    if seeded != want { return .Some("another `hash_seed` gives ${seeded}, not ${want}") }
+    .None
+}
+
+/// Rule 3: what a 1.0 reader accepts, a 1.1 reader accepts with the same values. And what only a 1.1
+/// reader accepts is refused by a 1.0 reader because it is newer.
+priv fn newer_reads_older(r: Reader, text: [u8]) -> Option<str> {
+    let doc = bloodytoml.Doc.new()
+    let scratch = bloodytoml.Scratch.new()
+    let old = ask(r, .Bytes, text, bloodytoml.Options { spec: .V1_0 }, mut doc, mut scratch)
+    let new = ask(r, .Bytes, text, bloodytoml.Options { spec: .V1_1 }, mut doc, mut scratch)
+    match old {
+        .Read(_) => if old == new { .None } else { .Some("as 1.0 it is ${old}, but as 1.1 ${new}") }
+        .Refused(e) => {
+            let newer = e.kind == .NeedsNewerSpec
+            if new is .Read(_) && !newer { return .Some("1.1 reads it, but 1.0 says ${e}") }
+            .None
+        }
+    }
+}
+
+/// Rule 3 for a text whose first newer place is known: 1.0 stops there, and only for that.
+priv fn older_refuses_newer(r: Reader, made: Made) -> Option<str> {
+    let doc = bloodytoml.Doc.new()
+    let scratch = bloodytoml.Scratch.new()
+    match ask(r, .Bytes, made.text, bloodytoml.Options { spec: .V1_0 }, mut doc, mut scratch) {
+        .Read(tree) => if made.newer.is_none() { first_difference(tree, made.tree) } else { .Some("1.0 reads what only 1.1 allows") }
+        .Refused(e) => {
+            let .Some(place) = made.newer else { return .Some("1.0 refuses what it allows: ${e}") }
+            if e.kind != .NeedsNewerSpec { return .Some("1.0 does not say that this is newer: ${e}") }
+            if e.offset >= place.start && e.offset <= place.end { .None } else { .Some("the newer part is at ${place}, not at ${e.offset}") }
+        }
+    }
+}
+
+/// Rule 4: a text up to a limit is read, and one over it is refused for that reason.
+priv fn keeps_limits(r: Reader, way: Way, made: Made) -> Option<str> {
+    let size = made.text.len()
+    let nodes = made.tree.len() - 1
+    let depth = deepest(made.tree)
+    let exact = bloodytoml.Options { spec: made.spec, max_input_bytes: size, max_nodes: nodes, max_depth: depth }
+    let doc = bloodytoml.Doc.new()
+    let scratch = bloodytoml.Scratch.new()
+    if ask(r, way, made.text, exact, mut doc, mut scratch) is .Refused(e) { return .Some("refuses a text up to its limits: ${e}") }
+    if size > 0 {
+        let less = bloodytoml.Options { max_input_bytes: size - 1, ..exact }
+        if stops_with(r, way, made.text, less, .InputTooLarge { max: size - 1 }) is .Some(why) { return .Some(why) }
+    }
+    if nodes > 0 {
+        let less = bloodytoml.Options { max_nodes: nodes - 1, ..exact }
+        if stops_with(r, way, made.text, less, .TooManyNodes { max: nodes - 1 }) is .Some(why) { return .Some(why) }
+    }
+    if depth > 0 {
+        let less = bloodytoml.Options { max_depth: depth - 1, ..exact }
+        if stops_with(r, way, made.text, less, .TooDeep { max: depth - 1 }) is .Some(why) { return .Some(why) }
+    }
+    .None
+}
+
+priv fn stops_with(r: Reader, way: Way, text: [u8], options: bloodytoml.Options, kind: bloodytoml.ErrorKind) -> Option<str> {
+    let doc = bloodytoml.Doc.new()
+    let scratch = bloodytoml.Scratch.new()
+    match ask(r, way, text, options, mut doc, mut scratch) {
+        .Read(_) => .Some("reads a text over a limit, should be ${kind}")
+        .Refused(e) => if e.kind == kind { error_fits(e, text) } else { .Some("says ${e.kind}, not ${kind}") }
+    }
+}
+
+/// Both readers accept a text and find the same in it, or both refuse it, see [[Known]].
+priv fn both_agree(r: Reader, text: [u8], spec: bloodytoml.Spec) -> Option<str> {
+    let doc = bloodytoml.Doc.new()
+    let scratch = bloodytoml.Scratch.new()
+    agrees(ask(r, .Bytes, text, bloodytoml.Options { spec: spec }, mut doc, mut scratch), text, spec)
+}
+
+/// Rule 9: a document that has read a text once takes no more memory when it reads it again.
+priv fn reads_again_for_free(r: Reader, way: Way, text: [u8], options: bloodytoml.Options) -> Option<str> {
+    let doc = bloodytoml.Doc.new()
+    let scratch = bloodytoml.Scratch.new()
+    let whole = std.text.from_utf8_lossy(text)
+    if reading_costs(way, text, whole, options, mut doc, mut scratch) is .None { return .None }
+    let cost = reading_costs(way, text, whole, options, mut doc, mut scratch) ?? 0
+    if r == .Allocates { cost += 1 }
+    if cost == 0 { .None } else { .Some("${way} allocates ${cost} times when it reads the text again") }
+}
+
+/// How many times one reading allocates. Nothing for a text that is refused, because its error does.
+priv fn reading_costs(way: Way, text: [u8], whole: str, options: bloodytoml.Options, mut doc: bloodytoml.Doc, mut scratch: bloodytoml.Scratch) -> Option<u64> {
+    let before = std.perf.heap_allocs()
+    let read = match way {
+        .Into | .Parse => (try doc.parse_into(whole, options)) is .Ok(_)
+        .BytesInto | .Bytes => (try doc.parse_into(text, options)) is .Ok(_)
+        .View => (try scratch.parse_view(text, options)) is .Ok(_)
+    }
+    let after = std.perf.heap_allocs()
+    if read { .Some(after - before) } else { .None }
+}

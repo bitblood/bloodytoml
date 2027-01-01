@@ -1,0 +1,119 @@
+namespace bloodytoml_rules
+
+// Rules 5 to 8: emit, encode/decode, format, and Editor.
+
+test "R5 what emit writes reads back as the same table" (seed: u64) {
+    let broken = each(seed) { t => reads_back(.Sound, draw_made(mut t).tree) }
+    assert broken == ""
+}
+
+test "R6 what encode writes decodes to the same value" (seed: u64) {
+    let broken = each(seed) { t => comes_back(.Nothing, draw_sample(mut t)) }
+    assert broken == ""
+}
+
+test "R7 format keeps every value and every comment, and does nothing the second time" (seed: u64) {
+    let broken = each(seed) { t =>
+        let made = draw_made(mut t)
+        let why = only_tidies(.Nothing, made.text, made.spec)?
+        .Some("${as_literal(made.text)}: ${why}")
+    }
+    assert broken == ""
+}
+
+test "R8 an edit changes one place" (seed: u64) {
+    let broken = each(seed) { t => one_edit(.Nothing, mut t) }
+    assert broken == ""
+}
+
+test "R8 an edit that fails changes nothing" (seed: u64) {
+    let broken = each(seed) { t => one_failure(.Nothing, mut t) }
+    assert broken == ""
+}
+
+fn one_edit(slip: Slip, mut t: std.Tape) -> Option<str> {
+    let made = draw_made(mut t)
+    let id = draw_target(mut t, made)?
+    let name = bloodytoml.quote_key(made.tree[id].key ?? "")
+    let up = found_name(made, made.tree[id].parent)
+    let full = if up.is_empty() { name } else { "${up}.${name}" }
+    let value = spell_value(mut t, .V1_0)
+    let other: Vec<Item> = [Item { kind: kind_of(value.held), held: value.held.clone(), children: [], ..made.tree[id].clone() }]
+    let change: Change = match t.pick(3) {
+        0 => .Set { name: full.clone(), value: value_of(other, 0) }
+        1 => .Rename { name: full.clone(), key: "no such key yet" }
+        _ => .Remove { name: full.clone() }
+    }
+    let why = changes_one_place(slip, made, id, change, other)?
+    .Some("${as_literal(made.text)} at `${full}`: ${why}")
+}
+
+fn one_failure(slip: Slip, mut t: std.Tape) -> Option<str> {
+    let made = draw_made(mut t)
+    let id = draw_target(mut t, made)?
+    if made.tree[id].kind == .Table { return .None }
+    let why = leaves_text_alone(slip, made, found_name(made, id))?
+    .Some("${as_literal(made.text)}: ${why}")
+}
+
+/// The full name of a node, as bloodytoml writes it.
+fn found_name(made: Made, id: u64) -> str {
+    let .Ok(doc) = try bloodytoml.parse(made.text, spec: made.spec) else { return "" }
+    if doc.root().node(id) is .Some(n) { n.path() } else { "" }
+}
+
+test "the comments of a text are found without bloodytoml" {
+    for i in 0..1000 {
+        let t = std.tape.fresh(i)
+        let made = draw_made(mut t)
+        let want: Vec<str> = []
+        for comment in made.comments { want.push(comment.trim()) }
+        assert comments_in(made.text) == want
+    }
+}
+
+test "a table holds what its items hold" {
+    for i in 0..500 {
+        let t = std.tape.fresh(i)
+        let tree = draw_made(mut t).tree
+        let table = table_of(tree, 0)
+        assert table.len() == tree[0].children.len()
+        for child in tree[0].children {
+            assert table.get(tree[child].key ?? "") is .Some(value) && (value == value_of(tree, child) || "${tree[child].held}".contains("${NAN_BITS}") || tree[child].children.len() > 0)
+        }
+    }
+}
+
+test "R5 notices a writer that loses or changes something" {
+    let blind = missed([.MinusZeroLost, .OffsetTurned, .NanosLost, .LastValueLost, .KeysSwapped, .EscapeCutsString]) { r, t =>
+        reads_back(r, draw_made(mut t).tree)
+    }
+    assert blind == ""
+}
+
+test "R6, R7 and R8 notice a planted mistake" {
+    assert slips([.ListShortened, .NumberRounded], { slip, t => comes_back(slip, draw_sample(mut t)) }) == ""
+    assert slips([.CommentLost, .GrowsEachTime, .StringsTidied], { slip, t =>
+        let made = draw_made(mut t)
+        only_tidies(slip, made.text, made.spec)
+    }) == ""
+    assert slips([.EditForgotten, .LastByteLost], { slip, t => one_edit(slip, mut t) }) == ""
+    assert slips([.FailureWrites], { slip, t => one_failure(slip, mut t) }) == ""
+}
+
+/// The slips that a rule lets pass, one line each.
+fn slips(all: Vec<Slip>, rule: (Slip, mut std.Tape) -> Option<str>) -> str {
+    let out = ""
+    for slip in all {
+        let noticed = false
+        for i in 0..PATIENCE {
+            let t = std.tape.fresh(i)
+            if rule(slip, mut t).is_some() {
+                noticed = true
+                break
+            }
+        }
+        if !noticed { out.push("${slip}\n") }
+    }
+    out
+}

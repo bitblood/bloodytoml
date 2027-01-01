@@ -1,0 +1,6 @@
+Package {
+    name: "bloodytoml_values_bench"
+    src: "."
+    caps: []
+    deps: [Dep { name: "bloodytoml", source: .Workspace }]
+}

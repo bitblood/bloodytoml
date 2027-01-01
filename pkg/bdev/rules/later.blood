@@ -1,0 +1,207 @@
+/// Rules 5 to 8: emit, format, encode/decode, and Editor.
+namespace bloodytoml_rules
+
+priv fn emit(tree: Vec<Item>) -> str { bloodytoml.emit(table_of(tree, 0)) }
+
+priv fn format(text: str, spec: bloodytoml.Spec) -> str fails { bloodytoml.Error } {
+    bloodytoml.format(text, spec: spec)?
+}
+
+priv fn encode(x: Sample) -> Option<str> { (try bloodytoml.encode(x)).ok() }
+
+priv fn decode(text: str) -> Option<Sample> { (try bloodytoml.decode<Sample>(text)).ok() }
+
+priv fn edit(text: str, spec: bloodytoml.Spec, change: Change) -> Edited fails { bloodytoml.Error } {
+    let editor = bloodytoml.Editor.open(text, spec: spec)?
+    let failed = match change {
+        .Set { name, value } => (try editor.set(name, value)) is .Err(_)
+        .Rename { name, key } => (try editor.rename(name, key)) is .Err(_)
+        .Remove { name } => (try editor.remove(name)) is .Err(_)
+    }
+    Edited { text: editor.text(), failed: failed }
+}
+
+/// One change of a text.
+priv enum Change {
+    Set { name: str, value: bloodytoml.Value }
+    Rename { name: str, key: str }
+    Remove { name: str }
+}
+
+priv struct Edited {
+    priv text: str
+    priv failed: bool
+}
+
+/// A mistake planted into what these functions answer.
+@derive(Copy, Eq, Show)
+priv enum Slip {
+    Nothing
+    /// The last comment is gone after formatting.
+    CommentLost
+    /// Formatting adds a line every time.
+    GrowsEachTime
+    /// Formatting also takes blanks out of strings.
+    StringsTidied
+    /// An edit does nothing.
+    EditForgotten
+    /// An edit also takes the last byte of the text.
+    LastByteLost
+    /// An edit that fails leaves a mark in the text.
+    FailureWrites
+    /// A list comes back without its last element.
+    ListShortened
+    /// A large number comes back as the nearest float.
+    NumberRounded
+}
+
+/// Rule 5: what is written from a table is TOML 1.0 and reads back as that table, in both readers.
+priv fn reads_back(r: Reader, tree: Vec<Item>) -> Option<str> {
+    let text = emit(tree)
+    let doc = bloodytoml.Doc.new()
+    let scratch = bloodytoml.Scratch.new()
+    let read = ask(r, .Bytes, text, bloodytoml.Options { spec: .V1_0 }, mut doc, mut scratch)
+    if read is .Read(back) && same_values(tree, 0, back, 0) is .Some(why) { return .Some("${as_literal(text)}: ${why}") }
+    if read is .Refused(e) { return .Some("${as_literal(text)} is refused: ${e}") }
+    agrees(read, text, .V1_0)
+}
+
+/// Whether two values hold the same, in the same order. Styles and places do not count.
+priv fn same_values(a: Vec<Item>, i: u64, b: Vec<Item>, j: u64) -> Option<str> { same_but(a, i, b, j, 0) }
+
+/// Like [[same_values]], but does not look at the value of `except`. 0 is none.
+priv fn same_but(a: Vec<Item>, i: u64, b: Vec<Item>, j: u64, except: u64) -> Option<str> {
+    if except > 0 && i == except { return .None }
+    let count = a[i].children.len()
+    if a[i].kind != b[j].kind || a[i].held != b[j].held || count != b[j].children.len() {
+        return .Some("${b[j]} stands where ${a[i]} should")
+    }
+    for at in 0..count {
+        let x = a[i].children[at]
+        let y = b[j].children[at]
+        if a[x].key != b[y].key { return .Some("the key ${b[y].key} stands where ${a[x].key} should") }
+        if same_but(a, x, b, y, except) is .Some(why) { return .Some(why) }
+    }
+    .None
+}
+
+/// The same values in bloodytoml's own type, for its writers.
+priv fn table_of(tree: Vec<Item>, id: u64) -> bloodytoml.Table {
+    let out = bloodytoml.Table.new()
+    for child in tree[id].children {
+        let _ = out.insert((tree[child].key ?? "").clone(), value_of(tree, child))
+    }
+    out
+}
+
+priv fn value_of(tree: Vec<Item>, id: u64) -> bloodytoml.Value {
+    match tree[id].held {
+        .Text(text) => .Str(text.clone())
+        .Whole(number) => .Int(number)
+        .Real(bits) => .Float(std.f64.from_bits(bits))
+        .Truth(yes) => .Bool(yes)
+        .Time(m) => if bloodytoml.DateTime.parse(shown(m)) is .Some(d) { .DateTime(d) } else { .Str("no date: ${shown(m)}") }
+        .Nothing => {
+            if tree[id].kind == .Table { return .Table(table_of(tree, id)) }
+            let items: Vec<bloodytoml.Value> = []
+            for child in tree[id].children { items.push(value_of(tree, child)) }
+            .Array(items)
+        }
+    }
+}
+
+/// Rule 7: formatting keeps every value, every comment and their order, and doing it twice changes
+/// nothing more. A text for TOML 1.0 stays one.
+priv fn only_tidies(slip: Slip, text: str, spec: bloodytoml.Spec) -> Option<str> {
+    let once = match try tidied(slip, text, spec) {
+        .Ok(out) => out.clone()
+        .Err(e) => return .Some("refuses a right text: ${e}")
+    }
+    let doc = bloodytoml.Doc.new()
+    let scratch = bloodytoml.Scratch.new()
+    let options = bloodytoml.Options { spec: spec }
+    let before = read_as(.Bytes, text, options, mut doc, mut scratch)
+    match read_as(.Bytes, once, options, mut doc, mut scratch) {
+        .Refused(e) => return .Some("${as_literal(once)} is refused: ${e}")
+        .Read(after) => {
+            if before is .Read(tree) && same_values(tree, 0, after, 0) is .Some(why) { return .Some("${as_literal(once)}: ${why}") }
+        }
+    }
+    let kept = comments_in(once)
+    let wanted = comments_in(text)
+    if kept != wanted { return .Some("the comments are ${kept}, not ${wanted}") }
+    match try tidied(slip, once, spec) {
+        .Ok(twice) => if twice == once { .None } else { .Some("a second time gives ${as_literal(twice)}, not ${as_literal(once)}") }
+        .Err(e) => .Some("refuses its own text: ${e}")
+    }
+}
+
+priv fn tidied(slip: Slip, text: str, spec: bloodytoml.Spec) -> str fails { bloodytoml.Error } {
+    let out = format(text, spec)?
+    match slip {
+        .CommentLost => {
+            let all = comment_spans(out)
+            if all.is_empty() { return out }
+            let last = all[all.len() - 1]
+            "${out[0..last.start]}${out[last.end..]}"
+        }
+        .GrowsEachTime => {
+            let tail: u64 = 0
+            while tail < text.len() && text.byte(text.len() - 1 - tail) == '\n' { tail += 1 }
+            let extra = ""
+            for _ in 0..tail + 1 { extra.push("\n") }
+            "${out}${extra}"
+        }
+        .StringsTidied => out.replace("  ", " ")
+        _ => out
+    }
+}
+
+/// The comments of a right text without the blanks at their ends, found without bloodytoml.
+priv fn comments_in(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for span in comment_spans(text) { out.push(text[span.start..span.end].trim()) }
+    out
+}
+
+/// A comment starts with a `#` outside of strings and ends with its line.
+priv fn comment_spans(text: [u8]) -> Vec<bloodytoml.Span> {
+    let out: Vec<bloodytoml.Span> = []
+    let at: u64 = 0
+    while at < text.len() {
+        if text[at] == '#' {
+            let start = at
+            while at < text.len() && text[at] != '\n' { at += 1 }
+            out.push(bloodytoml.Span { start: start, end: if text[at - 1] == '\r' { at - 1 } else { at } })
+        } else if text[at] == '"' || text[at] == '\'' {
+            at = after_string(text, at)
+        } else {
+            at += 1
+        }
+    }
+    out
+}
+
+/// The first byte after the string or quoted key that starts at `open`.
+priv fn after_string(text: [u8], open: u64) -> u64 {
+    let quote = text[open]
+    let long = open + 2 < text.len() && text[open + 1] == quote && text[open + 2] == quote
+    let at = open + if long { 3 } else { 1 }
+    while at < text.len() {
+        if text[at] == '\\' && quote == '"' {
+            at += 2
+        } else if text[at] != quote {
+            at += 1
+        } else if !long {
+            return at + 1
+        } else if at + 2 < text.len() && text[at + 1] == quote && text[at + 2] == quote {
+            // Up to two more quotes belong to the string.
+            at += 3
+            while at < text.len() && text[at] == quote { at += 1 }
+            return at
+        } else {
+            at += 1
+        }
+    }
+    text.len()
+}

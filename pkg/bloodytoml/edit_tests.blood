@@ -1,0 +1,335 @@
+namespace bloodytoml
+
+/// The text after `change`.
+priv fn edited(text: str, change: (mut Editor) -> () fails E) -> str fails E { edited_as(text, .V1_1, change)? }
+
+priv fn edited_as(text: str, spec: Spec, change: (mut Editor) -> () fails E) -> str fails E {
+    let editor = Editor.open(text, spec: spec) catch { e => return "no TOML: ${e}" }
+    change(mut editor)?
+    editor.text()
+}
+
+priv fn table_with(move pairs: Vec<(str, Value)>) -> Value {
+    let table = Table.new()
+    for (key, value) in move pairs { let _ = table.insert(move key, move value) }
+    .Table(move table)
+}
+
+priv fn error_of(kind: EditErrorKind, key: str) -> Result<(), EditError> {
+    .Err(EditError { kind: kind.clone(), key: key.clone() })
+}
+
+test "set puts another value in the place of the old one and keeps every other byte" {
+    let text = """
+        # Top
+        name   =   "old"   # keep this
+        count = 1 # untouched
+
+        [server] # inline
+          host = "127.0.0.1" # bind
+          port = 8080 # default
+
+        """
+    assert edited(text, { e =>
+        e.set("name", .Str("new"))?
+        e.set("server.port", .Int(9090))?
+    })? == """
+        # Top
+        name   =   "new"   # keep this
+        count = 1 # untouched
+
+        [server] # inline
+          host = "127.0.0.1" # bind
+          port = 9090 # default
+
+        """
+}
+
+test "set reaches elements of arrays and keys of inline tables" {
+    let text = """
+        tags = [
+          "a", # first
+          "b", # second
+        ]
+        p = { x = 1, y = { z = 2 } } # point
+
+        """
+    assert edited(text, { e =>
+        e.set("tags[0]", .Str("A"))?
+        e.set("tags[-1]", .Str("B"))?
+        e.set("p.y.z", .Bool(true))?
+    })? == """
+        tags = [
+          "A", # first
+          "B", # second
+        ]
+        p = { x = 1, y = { z = true } } # point
+
+        """
+}
+
+test "set replaces a whole array or inline table with what is in it" {
+    let text = "a = [\n  1, # one\n  2\n] # list\nb = { c = 1 } # table\n"
+    assert edited(text, { e => e.set("a", .Array([.Int(3)]))? })? == "a = [3] # list\nb = { c = 1 } # table\n"
+    assert edited(text, { e => e.set("b", .Int(4))? })? == "a = [\n  1, # one\n  2\n] # list\nb = 4 # table\n"
+    let point = table_with([("x", .Int(1)), ("y z", .Str("a\"b"))])
+    assert edited("a = 1 # one\n", { e => e.set("a", point)? })? == "a = { x = 1, \"y z\" = \"a\\\"b\" } # one\n"
+}
+
+test "a line break at the end, a byte order mark and the kind of line breaks stay as they are" {
+    assert edited("a = 1\r\nb = 2 # two\r\n", { e => e.set("a", .Int(3))? })? == "a = 3\r\nb = 2 # two\r\n"
+    assert edited("\u{feff}a = 1", { e => e.set("a", .Int(3))? })? == "\u{feff}a = 3"
+}
+
+test "set changes nothing when the value is there already, however it is written" {
+    let text = "mask = 0x1F # hex\nlist = [\n  1, # one\n  2.0,\n]\ns = 'a'\n[t]\nx = 1\n"
+    assert edited(text, { e =>
+        e.set("mask", .Int(31))?
+        e.set("list", .Array([.Int(1), .Float(2.0)]))?
+        e.set("s", .Str("a"))?
+        e.set("t", table_with([("x", .Int(1))]))?
+    })? == text
+    assert edited("n = nan\n", { e => e.set("n", .Float(std.f64.NAN))? })? == "n = nan\n"
+    // One key more or another order is another table.
+    assert edited("t = { a = 1, b = 2 }\n", { e =>
+        e.set("t", table_with([("b", .Int(2)), ("a", .Int(1))]))?
+    })? == "t = { b = 2, a = 1 }\n"
+}
+
+test "set_raw writes the value the way it is given" {
+    assert edited("a = 1 # one\n", { e => e.set_raw("a", "0x1F")? })? == "a = 0x1F # one\n"
+    assert edited("a = 1\n", { e => e.set_raw("b", " 'C:\\x' ")? })? == "a = 1\nb = 'C:\\x'\n"
+    assert edited("a = 1 # one\n", { e => e.set_raw("a", "'''\nx\ny'''")? })? == "a = '''\nx\ny''' # one\n"
+    assert edited("a = [1]\n", { e => e.set_raw("a[0]", "{ b = 1_000 }\n")? })? == "a = [{ b = 1_000 }]\n"
+}
+
+test "set_raw takes one value and nothing else" {
+    let editor = Editor.open("a = 1\n")?
+    for text in ["", " ", "1 2", "1\nb = 2", "1 # one", "b = 1", "1,", "]", "\"x", "\r1", "1\r", " \r 1", "1\r\r\n"] {
+        assert (try editor.set_raw("a", text)) is .Err(EditError { kind: .BadValue { .. }, .. })
+        assert editor.text() == "a = 1\n"
+    }
+    // CRLF at boundaries is allowed.
+    editor.set_raw("a", "\r\n0x1F\r\n")?
+    assert editor.text() == "a = 0x1F\n"
+    // The place is counted in the text of the value.
+    let .Err(e) = try editor.set_raw("a", " [1,\n x]") else { fail std.NotFound {} }
+    let .BadValue(why) = e.kind else { fail std.NotFound {} }
+    assert (why.line, why.column, why.offset) == (2, 2, 6)
+    let .Err(e) = try editor.set_raw("a", "  @") else { fail std.NotFound {} }
+    let .BadValue(why) = e.kind else { fail std.NotFound {} }
+    assert (why.line, why.column, why.offset) == (1, 3, 2)
+}
+
+test "set_raw expands inline tables on array-of-tables elements preserving raw spellings" {
+    let text = "[[a]] # keep\n  x = 1\n[a.sub]\n  y = 2\n\n[[a]]\n  x = 3\n"
+    assert edited(text, { e => e.set_raw("a[0]", "{ x = 0x1F, 'y z' = 'hi', d.k = 1_000 }")? })? ==
+        "[[a]] # keep\n  x = 0x1F\n  'y z' = 'hi'\n  d.k = 1_000\n\n[[a]]\n  x = 3\n"
+    assert edited(text, { e => e.set_raw("a[0]", "{}")? })? == "[[a]] # keep\n\n[[a]]\n  x = 3\n"
+    assert edited("[[a]]\nx = 1\n", { e => e.set_raw("a[0]", "{\n  # note\n  k = 0b101,\n}")? })? == "[[a]]\nk = 0b101\n"
+    let editor = Editor.open(text)?
+    assert (try editor.set_raw("a[0]", "123")) == error_of(.OnlyTables, "a")
+    assert editor.text() == text
+}
+
+test "set_raw enforces Options limits before copying or parsing" {
+    let editor = Editor.open("a = 1\n", max_input_bytes: 32)?
+    let huge = "\"${std.text.repeat("x", 100_000)}\""
+    let before = std.perf.heap_bytes()
+    assert (try editor.set_raw("a", huge)) == error_of(.Refused { why: .InputTooLarge { max: 32 } }, "a")
+    assert std.perf.heap_bytes() - before < 2_000
+    let deep_editor = Editor.open("a = 1\n", max_depth: 2)?
+    assert (try deep_editor.set_raw("a", "[[[1]]]")) == error_of(.Refused { why: .TooDeep { max: 2 } }, "a")
+    let small_editor = Editor.open("a = 1\n", max_nodes: 3)?
+    assert (try small_editor.set_raw("a", "[1, 2, 3, 4]")) == error_of(.Refused { why: .TooManyNodes { max: 3 } }, "a")
+}
+
+test "editor handles deep structures iteratively" {
+    let depth: u64 = 5_000
+    let text = "a = ${std.text.repeat("[", depth)}1${std.text.repeat("]", depth)}\nb = 2\n"
+    let editor = Editor.open(text, max_depth: 6_000, max_nodes: 20_000)?
+    let deep_val = Value.Int(1)
+    for _ in 0..depth { deep_val = .Array([move deep_val]) }
+    // Identical value is recognized iteratively without rewriting.
+    editor.set("a", deep_val)?
+    assert editor.text() == text
+    assert editor.remove("a")?
+    assert editor.text() == "b = 2\n"
+    editor.set("a", deep_val)?
+    assert editor.root().get("a") is .Some(a) && holds(a, deep_val)
+}
+
+test "a text read as TOML 1.0 stays TOML 1.0" {
+    let editor = Editor.open("a = { b = 1 }\n", spec: .V1_0)?
+    let .Some(half_past) = DateTime.parse("07:32") else { fail std.NotFound {} }
+    assert (try editor.set_raw("a.b", "07:32")) is .Err(EditError { kind: .BadValue { .. }, .. })
+    assert (try editor.set_raw("a.b", "{ c = 1, }")) is .Err(EditError { kind: .BadValue { .. }, .. })
+    editor.set("a.b", .Str("\u{1b}"))?
+    editor.set("a.c", .DateTime(half_past))?
+    assert editor.text() == "a = { b = \"\\u001b\", c = 07:32:00 }\n"
+}
+
+test "a name that leads nowhere is refused with the part that does not fit" {
+    let editor = Editor.open("a = 1\nb = [1, 2]\nt = { x = 1 }\n[[r]]\n")?
+    assert (try editor.set("a..b", .Int(1))) == error_of(.BadName, "a..b")
+    assert (try editor.set("", .Int(1))) == error_of(.BadName, "")
+    assert (try editor.set("a.b", .Int(1))) == error_of(.NotATable, "a")
+    assert (try editor.set("b.c", .Int(1))) == error_of(.NotATable, "b")
+    assert (try editor.set("t[0]", .Int(1))) == error_of(.NotAnArray, "t")
+    assert (try editor.set("b[2]", .Int(1))) == error_of(.OutOfRange { len: 2 }, "b")
+    assert (try editor.set("b[-3].x", .Int(1))) == error_of(.OutOfRange { len: 2 }, "b")
+    assert (try editor.set("n[0]", .Int(1))) == error_of(.Missing, "n")
+    assert (try editor.set("t.n[0]", .Int(1))) == error_of(.Missing, "t.n")
+    assert (try editor.push("n", .Int(1))) == error_of(.Missing, "n")
+    assert (try editor.push("t", .Int(1))) == error_of(.NotAnArray, "t")
+    assert (try editor.push("r", .Int(1))) == error_of(.OnlyTables, "r")
+    assert (try editor.insert("r", 0, .Int(1))) == error_of(.OnlyTables, "r")
+    assert (try editor.set("r[0]", .Int(1))) == error_of(.OnlyTables, "r")
+    assert (try editor.insert("b", 3, .Int(1))) == error_of(.OutOfRange { len: 2 }, "b")
+    assert (try editor.rename("n", "m")) == error_of(.Missing, "n")
+    assert (try editor.rename("a", "b")) == error_of(.KeyTaken, "b")
+    assert (try editor.rename("t.x", "y.z")).is_ok()
+    assert (try editor.rename("b[0]", "c")) == error_of(.NoKey, "b[0]")
+    assert (try editor.set_comment("n", "x")) == error_of(.Missing, "n")
+    assert (try editor.remove("a.")) is .Err(EditError { kind: .BadName, .. })
+    assert editor.text() == "a = 1\nb = [1, 2]\nt = { \"y.z\" = 1 }\n[[r]]\n"
+}
+
+test "an edit that breaks a limit is refused and the text stays" {
+    let editor = Editor.open("a = 1\n", max_input_bytes: 12)?
+    assert (try editor.set("a", .Str("too long"))) == error_of(.Refused { why: .InputTooLarge { max: 12 } }, "a")
+    editor.set("a", .Str("short"))?
+    assert editor.text() == "a = \"short\"\n"
+    let editor = Editor.open("a = [1]\n", max_depth: 1)?
+    assert (try editor.set("a[0]", .Array([]))) == error_of(.Refused { why: .TooDeep { max: 1 } }, "a[0]")
+    assert editor.text() == "a = [1]\n"
+    let editor = Editor.open("a = 1\n", max_nodes: 1)?
+    assert (try editor.set("b", .Int(1))) == error_of(.Refused { why: .TooManyNodes { max: 1 } }, "b")
+    assert editor.root().len() == 1
+}
+
+test "an error says what is wrong in one line" {
+    let editor = Editor.open("a = 1\n")?
+    let .Err(e) = try editor.set("a.b", .Int(1)) else { fail std.NotFound {} }
+    assert "${e}" == "`a`: this is not a table, so it has no keys"
+    let .Err(e) = try editor.set_raw("a", "1 2") else { fail std.NotFound {} }
+    assert "${e}" == "`a`: this is not one TOML value: line 1, column 3: expected the end of the line"
+}
+
+test "rename gives a pair another key" {
+    let text = "a = 1 # one\n\"b c\" = { x.y = 1, z = 2 }\n"
+    assert edited(text, { e => e.rename("a", "d e")? })? == "\"d e\" = 1 # one\n\"b c\" = { x.y = 1, z = 2 }\n"
+    assert edited(text, { e => e.rename("\"b c\"", "b")? })? == "a = 1 # one\nb = { x.y = 1, z = 2 }\n"
+    assert edited(text, { e => e.rename("\"b c\".x.y", "z")? })? == "a = 1 # one\n\"b c\" = { x.z = 1, z = 2 }\n"
+    assert edited(text, { e => e.rename("a", "a")? })? == text
+    assert edited("'a' = 1\n", { e => e.rename("a", "a")? })? == "'a' = 1\n"
+}
+
+test "rename changes a table in every header and every dotted key" {
+    let text = """
+        [ a . "b" ] # first
+        x = 1
+
+        [[a.list]]
+        a.y = 1
+
+        [other]
+        a = 1
+
+        [a]
+        e.c.d = 1
+        e . 'c'. f = 2
+
+        """
+    assert edited(text, { e =>
+        e.rename("a", "n")?
+        e.rename("n.e.c", "long name")?
+        e.rename("n.e", "m")?
+    })? == """
+        [ n . "b" ] # first
+        x = 1
+
+        [[n.list]]
+        a.y = 1
+
+        [other]
+        a = 1
+
+        [n]
+        m."long name".d = 1
+        m . "long name". f = 2
+
+        """
+    let points = "p = { a.x = 1, b = 2, \"a\".y = 3 }\n"
+    assert edited(points, { e => e.rename("p.a", "c")? })? == "p = { c.x = 1, b = 2, c.y = 3 }\n"
+}
+
+test "rename of a table in one element of an array leaves the others alone" {
+    let text = "[[a]]\n[a.b]\nx = 1\n[[a]]\n[a.b]\nx = 2\n[a.b.c]\n"
+    assert edited(text, { e => e.rename("a[1].b", "d")? })? == "[[a]]\n[a.b]\nx = 1\n[[a]]\n[a.d]\nx = 2\n[a.d.c]\n"
+    assert edited(text, { e => e.rename("a", "d")? })? == "[[d]]\n[d.b]\nx = 1\n[[d]]\n[d.b]\nx = 2\n[d.b.c]\n"
+}
+
+test "comment gives what stands behind a value" {
+    let editor = Editor.open("""
+        a = 1 # one
+        # above b
+        b = "# no" #  two \t
+        c = [
+          1, # first
+          2 # second
+          , 3, 4 # fourth
+        ] # list
+        d = 1
+        e = 2 #
+        [t] # table
+        x.y = 1 # dotted
+        [[r]] # element
+        """)?
+    assert editor.comment("a")? == .Some("one")
+    assert editor.comment("b")? == .Some("two")
+    assert editor.comment("c")? == .Some("list")
+    assert editor.comment("c[0]")? == .Some("first")
+    assert editor.comment("c[1]")? == .Some("second")
+    assert editor.comment("c[2]")? == .None
+    assert editor.comment("c[3]")? == .Some("fourth")
+    assert editor.comment("d")? == .None
+    assert editor.comment("e")? == .Some("")
+    assert editor.comment("t")? == .Some("table")
+    assert editor.comment("t.x.y")? == .Some("dotted")
+    assert editor.comment("t.x")? == .None
+    assert editor.comment("r[0]")? == .Some("element")
+    assert editor.comment("nothing")? == .None
+}
+
+test "set_comment changes, adds and takes away a comment" {
+    let text = "a = 1   # one\nb = 2  \nc = [\n  1,\n  2 # two\n]\n[t]"
+    assert edited(text, { e =>
+        e.set_comment("a", " uno ")?
+        e.set_comment("b", "dos # tres")?
+        e.set_comment("c[0]", "first")?
+        e.set_comment("c[1]", "")?
+        e.set_comment("t", "table")?
+    })? == "a = 1   # uno\nb = 2 # dos # tres\nc = [\n  1, # first\n  2\n]\n[t] # table"
+    assert edited("a = 1   # one\n", { e => e.set_comment("a", "")? })? == "a = 1\n"
+    assert edited("a = 1 #\n", { e => e.set_comment("a", "")? })? == "a = 1\n"
+    assert edited("a = 1 #   \n", { e => e.set_comment("a", "")? })? == "a = 1\n"
+    assert edited("a = 1 #\n", { e => e.set_comment("a", "hi")? })? == "a = 1 # hi\n"
+    assert edited("a = 1  \n", { e => e.set_comment("a", "")? })? == "a = 1  \n"
+    assert edited("a = 1\r\nb = 2\r\n", { e => e.set_comment("a", "x")? })? == "a = 1 # x\r\nb = 2\r\n"
+}
+
+test "set_comment is refused where a comment would hide something or has no line" {
+    let editor = Editor.open("a = [1, 2]\nb = { c = 1 }\nd.e = 1\n[f.g]\n[[r]]\n")?
+    let text = editor.text()
+    for name in ["a[0]", "a[1]", "b.c", "d", "f", "r"] {
+        assert (try editor.set_comment(name, "x")) == error_of(.NoLine, name)
+        assert (try editor.set_comment(name, "")).is_ok()
+    }
+    for comment in ["x\ny", "x\r", "\u{0}", "a\u{7f}"] {
+        assert (try editor.set_comment("d.e", comment)) == error_of(.BadComment, "d.e")
+    }
+    assert editor.text() == text
+    editor.set_comment("d.e", "tab\tinside")?
+    assert editor.comment("d.e")? == .Some("tab\tinside")
+}

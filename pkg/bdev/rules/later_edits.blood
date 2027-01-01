@@ -1,0 +1,192 @@
+/// Rules 6 and 8: typed roundtrips and edit invariants.
+namespace bloodytoml_rules
+
+/// A type of our own with every kind of field.
+@derive(Eq, Show, std.Json)
+priv struct Sample {
+    priv name: str
+    priv small: u8
+    priv whole: i64
+    /// More than TOML can say when it does not fit an `i64`.
+    priv large: u64
+    priv part: f64
+    priv yes: bool
+    priv maybe: Option<str>
+    priv list: Vec<i64>
+    priv inner: SampleInner
+    priv boxes: Vec<SampleInner>
+}
+
+@derive(Eq, Show, std.Json)
+priv struct SampleInner {
+    priv key: str
+    priv number: Option<f64>
+}
+
+priv fn draw_sample(mut t: std.Tape) -> Sample {
+    let list: Vec<i64> = []
+    for _ in 0..t.pick(4) { list.push(some_whole(mut t)) }
+    let boxes: Vec<SampleInner> = []
+    for _ in 0..t.pick(3) { boxes.push(draw_inner(mut t)) }
+    let large = some_whole(mut t).cast_unsigned()
+    Sample {
+        name: text_from(draw_chars(mut t)),
+        small: t.pick(256).to_u8(),
+        whole: some_whole(mut t),
+        large: large,
+        part: some_real(mut t),
+        yes: t.bool(),
+        maybe: if t.bool() { .Some(text_from(draw_chars(mut t))) } else { .None },
+        list: list,
+        inner: draw_inner(mut t),
+        boxes: boxes,
+    }
+}
+
+priv fn draw_inner(mut t: std.Tape) -> SampleInner {
+    let number: Option<f64> = if t.bool() { .Some(some_real(mut t)) } else { .None }
+    SampleInner { key: draw_name(mut t), number: number }
+}
+
+priv fn some_whole(mut t: std.Tape) -> i64 { if draw_whole(mut t).held is .Whole(number) { number } else { 0 } }
+
+/// Never infinite and never NaN: how `encode` treats those is still open.
+priv fn some_real(mut t: std.Tape) -> f64 {
+    loop {
+        if draw_real(mut t).held is .Real(bits) {
+            let number = std.f64.from_bits(bits)
+            if number.is_finite() { return number }
+        }
+    }
+}
+
+/// Rule 6: a value of our own comes back as it was, or is refused because TOML cannot say it.
+priv fn comes_back(slip: Slip, x: Sample) -> Option<str> {
+    let .Some(text) = encode(x) else {
+        return if x.large > std.i64.MAX.cast_unsigned() { .None } else { .Some("refuses ${x}") }
+    }
+    let .Some(back) = decode(text) else { return .Some("cannot read back `${text}`") }
+    if slip == .ListShortened && !back.list.is_empty() { back.list.truncate(back.list.len() - 1) }
+    if slip == .NumberRounded { back.whole = back.whole / 1024 * 1024 }
+    // `==` takes `-0.0` for `0.0`.
+    let same = back == x && std.f64.to_bits(back.part) == std.f64.to_bits(x.part)
+    if same { .None } else { .Some("${x} comes back as ${back}") }
+}
+
+/// Rule 8: an edit changes one place. `id` is a value with a key, `other` holds the new value.
+priv fn changes_one_place(slip: Slip, made: Made, id: u64, change: Change, other: Vec<Item>) -> Option<str> {
+    let text = made.text.clone()
+    let result = match try edited(slip, text, made.spec, change) {
+        .Ok(result) => Edited { text: result.text.clone(), failed: result.failed }
+        .Err(e) => return .Some("does not open a right text: ${e}")
+    }
+    if result.failed { return .Some("refuses the edit") }
+    let after = result.text.clone()
+    let item: view Item = made.tree[id]
+    let key = item.key_span ?? item.span
+    let (from, to) = match change {
+        .Set { .. } => (item.span.start, item.span.end)
+        .Rename { .. } => (key.start, key.end)
+        .Remove { .. } => remove_bounds(text, line_start(text, key.start), line_end(text, item.span.end))
+    }
+    let kept = after.len() >= from + text.len() - to && std.bytes.starts_with(after, text[0..from]) && after.ends_with(text[to..])
+    if !kept { return .Some("changes more than ${from}..${to}: ${as_literal(after)}") }
+    let doc = bloodytoml.Doc.new()
+    let scratch = bloodytoml.Scratch.new()
+    let tree = match read_as(.BytesInto, after, bloodytoml.Options { spec: made.spec }, mut doc, mut scratch) {
+        .Read(tree) => tree.clone()
+        .Refused(e) => return .Some("leaves a wrong text, ${e}: ${as_literal(after)}")
+    }
+    let want = made.tree.clone()
+    match change {
+        .Set { name, .. } => {
+            let .Some(at) = found_at(doc.root(), name) else { return .Some("`${name}` is gone after `set`") }
+            if same_values(other, 0, tree, at) is .Some(why) { return .Some("`set` gives another value: ${why}") }
+        }
+        .Rename { key, .. } => want[id].key = .Some(key.clone())
+        .Remove { .. } => want[item.parent].children = item_less(want[item.parent].children, id)
+    }
+    let except: u64 = if change is .Set { .. } { id } else { 0 }
+    let why = same_but(want, 0, tree, 0, except)?
+    .Some("${why} in ${as_literal(after)}")
+}
+
+/// Rule 8 for a change that must fail: a name that leads through a plain value.
+priv fn leaves_text_alone(slip: Slip, made: Made, name: str) -> Option<str> {
+    let change: Change = .Set { name: "${name}.inside.it", value: .Int(1) }
+    match try edited(slip, made.text, made.spec, change) {
+        .Ok(result) => {
+            if !result.failed { return .Some("puts a key into a plain value: ${as_literal(result.text)}") }
+            if result.text == made.text { .None } else { .Some("a failed edit leaves ${as_literal(result.text)}") }
+        }
+        .Err(e) => .Some("does not open a right text: ${e}")
+    }
+}
+
+priv fn edited(slip: Slip, text: str, spec: bloodytoml.Spec, change: Change) -> Edited fails { bloodytoml.Error } {
+    let out = edit(text, spec, change)?
+    if slip == .EditForgotten { out.text = text.clone() }
+    if slip == .LastByteLost && !out.text.is_empty() {
+        let bytes = std.bytes.of_str(out.text)
+        out.text = std.text.from_utf8_lossy(bytes[0..bytes.len() - 1])
+    }
+    if slip == .FailureWrites && out.failed { out.text.push("#") }
+    out
+}
+
+priv fn item_less(children: Vec<u64>, id: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for child in children { if child != id { out.push(child) } }
+    out
+}
+
+priv fn remove_bounds(text: [u8], raw_from: u64, raw_to: u64) -> (u64, u64) {
+    let top: u64 = if std.bytes.starts_with(text, "\u{feff}") { 3 } else { 0 }
+    let from = std.num.max(raw_from, top)
+    let to = raw_to
+    if from == top || is_blank_line(text, prev_line_start(text, from, top)) {
+        while to < text.len() && is_blank_line(text, to) { to = line_end(text, to) }
+    }
+    if to == text.len() {
+        while from > top && is_blank_line(text, prev_line_start(text, from, top)) {
+            from = prev_line_start(text, from, top)
+        }
+    }
+    (from, to)
+}
+
+priv fn prev_line_start(text: [u8], at: u64, top: u64) -> u64 {
+    if at <= top { return top }
+    let out = at - 1
+    while out > top && text[out - 1] != '\n' { out -= 1 }
+    out
+}
+
+priv fn is_blank_line(text: [u8], head: u64) -> bool {
+    let at = head
+    while at < text.len() && (text[at] == ' ' || text[at] == '\t') { at += 1 }
+    at >= text.len() || text[at] == '\n' || text[at] == '\r'
+}
+
+priv fn line_start(text: [u8], at: u64) -> u64 {
+    let out = at
+    while out > 0 && text[out - 1] != '\n' { out -= 1 }
+    out
+}
+
+priv fn line_end(text: [u8], at: u64) -> u64 {
+    let out = at
+    while out < text.len() && text[out] != '\n' { out += 1 }
+    std.num.min(out + 1, text.len())
+}
+
+/// A value with a key in a table that has lines of its own, for an edit. Nothing when there is none.
+priv fn draw_target(mut t: std.Tape, made: Made) -> Option<u64> {
+    let fit: Vec<u64> = []
+    for id in 1..made.tree.len() {
+        let item: view Item = made.tree[id]
+        let boxed = item.style == .Header || item.style == .Dotted || item.style == .Implicit
+        if !boxed && item.key.is_some() && made.tree[item.parent].style == .Header { fit.push(id) }
+    }
+    if fit.is_empty() { .None } else { .Some(fit[t.pick(fit.len())]) }
+}

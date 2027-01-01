@@ -1,0 +1,188 @@
+/// Texts that a stranger would pick to make a reader slow, and what reading them costs.
+namespace bloodytoml_rules
+
+@derive(Copy, Eq, Show)
+priv enum Slow {
+    /// One table with very many keys.
+    ManyKeys
+    /// The same, with keys that differ only at their end.
+    SameBeginnings
+    /// The same inside of braces.
+    ManyInlineKeys
+    /// Keys with escapes, which have to be decoded before they can be compared.
+    EscapedKeys
+    /// `[[[[1]]]]`
+    DeepArrays
+    /// `{a = {a = {}}}`
+    DeepTables
+    /// `a.a.a.a = 1`
+    DeepKey
+    /// `[a.a.a.a]`
+    DeepHeader
+    /// Many headers with names of thirty parts.
+    LongHeaders
+    /// `[t1]` `[t2]`
+    ManyTables
+    /// `[[a]]` with a table and another array of tables in every element.
+    ManyElements
+    /// `a.b.k1 = 1` `a.b.k2 = 1`
+    DottedKeys
+    /// `a1.b = 1` `a2.b = 1`
+    DottedTables
+    /// An array with very many numbers.
+    ManyNumbers
+    /// Many arrays and tables with nothing in them.
+    ManyEmpty
+    HugeComment
+    ManyComments
+    LongString
+    /// A string of nothing but escapes.
+    Escapes
+    /// A string of nothing but hidden line breaks.
+    Folds
+    /// A string of single and double quotes, never three.
+    Quotes
+    /// An integer with very many zeros in front.
+    LongInteger
+    /// A float with very many digits.
+    LongFloat
+    /// Nothing but blanks and empty lines.
+    Blanks
+    /// Very many right keys, and at the end one that is there already.
+    ErrorAtEnd
+    /// A string that never ends.
+    NeverEnds
+}
+
+priv const SLOW: [Slow; 26] = [
+    .ManyKeys, .SameBeginnings, .ManyInlineKeys, .EscapedKeys, .DeepArrays, .DeepTables, .DeepKey,
+    .DeepHeader, .LongHeaders, .ManyTables, .ManyElements, .DottedKeys, .DottedTables, .ManyNumbers,
+    .ManyEmpty, .HugeComment, .ManyComments, .LongString, .Escapes, .Folds, .Quotes, .LongInteger,
+    .LongFloat, .Blanks, .ErrorAtEnd, .NeverEnds,
+]
+
+/// A text of this shape that grows with `n`. For `2 * n` it is twice as long.
+priv fn slow_text(shape: Slow, n: u64) -> str {
+    match shape {
+        .ManyKeys => numbered("kN = 1\n", n)
+        .SameBeginnings => numbered("the-same-beginning-that-is-longer-than-any-word-a-reader-takes-at-once-N = 1\n", n)
+        .ManyInlineKeys => "a = {${numbered("kN = 1, ", n)}b = 1}"
+        .EscapedKeys => numbered("\"\\u006B\\tN\" = 1\n", n)
+        .DeepArrays => "a = ${"[".repeat(n)}1${"]".repeat(n)}"
+        .DeepTables => "a = ${"{a = ".repeat(n)}1${"}".repeat(n)}"
+        .DeepKey => "${"a.".repeat(n)}a = 1"
+        .DeepHeader => "[${"a.".repeat(n)}a]"
+        .LongHeaders => numbered("[${"part.".repeat(30)}N]\n", n)
+        .ManyTables => numbered("[tN]\na = 1\n", n)
+        .ManyElements => "[[a]]\nb = 1\n[a.c]\nd = 1\n[[a.e]]\n[[a.e]]\n[a.e.f]\n".repeat(n)
+        .DottedKeys => numbered("a.b.kN = 1\n", n)
+        .DottedTables => numbered("aN.b = 1\n", n)
+        .ManyNumbers => "a = [${"1, 2.5, 0x1F, ".repeat(n)}]"
+        .ManyEmpty => "a = [${"[], {}, ".repeat(n)}]"
+        .HugeComment => "#${"a comment of many words ".repeat(n)}\na = 1"
+        .ManyComments => "# a\n\n".repeat(n)
+        .LongString => "a = \"${"plain words ".repeat(n)}\""
+        .Escapes => "a = \"${"\\n\\u00E9\\U0001F600".repeat(n)}\""
+        .Folds => "a = \"\"\"${"\\\n   ".repeat(n)}\"\"\""
+        .Quotes => "a = \"\"\"${"a\"\"b'''".repeat(n)}\"\"\""
+        .LongInteger => "a = 0x${"0".repeat(n)}1"
+        .LongFloat => "a = 0.${"12345678".repeat(n)}e5"
+        .Blanks => "${" \t \n".repeat(n)}a = ${" ".repeat(n)}1"
+        .ErrorAtEnd => "${numbered("kN = 1\n", n)}k00000000 = 2"
+        .NeverEnds => "a = \"\"\"${"plain words\n".repeat(n)}"
+    }
+}
+
+/// `line` for every number below `count`, which stands in the place of `N`.
+priv fn numbered(line: str, count: u64) -> str {
+    let out = ""
+    for i in 0..count { out.push(line.replace("N", digits(i, 8))) }
+    out
+}
+
+/// 512 keys of five letters that look alike to a hash index: `std.hash.wyhash(key, 0) >> 32` ends in
+/// the same 16 bits. Found by trying. Another hash needs other keys.
+priv const LOOKALIKES: str = "_Zmaa6ktaaPLBaaR6Kaa8TSaaFskbaZJzbatIEba6tLbaxJdcaRFrcae3rcaW2PcaRAQca4s8calTfdaTnndaXevdaXKHda6oLdaEU_da4-LearXpfaxKxfa-5Hfab7Rfa6E3faXA8fa3EggahFpgaz-wgaymWgauBWgaiA1gazX5gaukihaEdjhay9lhas4mhaytChaLpBiaS7Dia54HiaF-bjaOKejaCNuja1CHjaeAGkaCIRkaNTPlaod3lakHWmaj0XmaJTlna9-unabcLna9XUnapI-nau5eoaBo-oa-lNpafRUpavupqareOqanFeraWGhrawwiragbwraXExraSAyraUCJra8QSraMc7raW8asawLDsaamKsaRpMsa9CwtaGPwtaxKZtaM-vuaFIPuawxqvayjEvam2Pva284vavp_vawTmwaE7Mwa0DixamOXxa215xa7gXyayFcAaMJpAac8xAa9QBAaYCEAagxMAazjSAaAJDBaOIFBamWPBae4ZBaPveCaVypCaiNBCarKZCa_toDaw-IDa1-IDa-YLDapsSDavwjEaMjHEaoqOEa8yREaXW1EaaNaFambrFatOHFa-jVFaZE0FalEgGaolAGaMKDGa8EVGageXGazdwHaKF7HaukoIaFZpIaKmsIayBhJal-MJaq5XJaQofKa7smLaz9FLaNnMLa7o9La14cMaJWHMa_9XMaXw_MaxN_MaqgkNadDqNaGxANaqmQNa9LTNa0YZNaB_qOaeNrOaHT6OaUIAPa2QFPaYySPac_aQa9DlQacTyQauuMQawBSQaP-WQanIPRadvTRas6tSa0WuSa3zASamZHSaKIJSaeNKSaamSSaPvBTaGQeUam9lUadOYUa3_4Va7h-Wak0lXaH2yXa3M2Xa3RoYahuvYaeINYa2HQYa7XQYaRPXYa4qYYa1OgZaQLJZarnRZaBIVZaa_3ZaIK9Zap9D0a0aI0aj290a02n1a8tv1aAuy1anka2avWo2aqIO2aSNO2a58R2a2h12aQR72aRLD3aZnF3asWT3aI_53aKcA4aZ8B4aDPH4aHi64aEhi5aUEn5aufo5aC1v5aHfB5afuI5abxI5afhM5aAZP5aCr55acM95aRff6a9Fg6aTNg6aoqj6aKRp6aeiu6anfx6adiF7aQgI7anK07au667aMu38alhm9aeop9ag0p-ayhE-au_c_a0Fj_ai3G_axkS_aM5uabuvAabsYIab_MOab4J1abfgJbbC4Mbb_qNbbEC0bbcwhcbq51cbBN3cbAj_cbGUhdbNyldb7vrdb2hDdb34MdbqYWdbH3lebXSHebbTHebGBNeb4nZebREZebLEpfbDFxfbZ9EfbGVJfbSXJfbdKMfbh8ggbwZygb-HJgbxlVgbYYVgbZZ_gbkFDhbB5HhbIXQhb9XWhb2g7hbxebibxCcibbzBibQTJibKjSibgR1ibBvejbNwIjbAuUjbHaLkbU5NkbdA2kbVsvlb9R0lbKv0mbcp_mbL1PnbIhkobX1YobeJ8obWenpbZDCpbqsRpbJy3pbHQ6pbotGqbGdMqbo0RqbXZ1qblJfrbfemrbNlOrbaRisbJXbtbhyftbfMztb3gKtb1QXtbJD6tbHa7tbqEyubkJzubk31ubSA4ubPldvb8UfvbASsvbRjYvbrC0vbFrhwbMEuwbgyJwbAkPwbFU2wbIK_wbycaxbudaxbQuBxbDQCxbEHZxb4G0xbmOfybIwzyb7R7ybK88ybJknzbnAuzby8NzbEy9zbW4qAbT7ZAbN15Abzg7AbV0bBb1dlBb6UmBblkxBbOsyBbxlKBbOdMBbR-VBbDJ1BbAutCb6gvCbnTvCbUnyCbMC3Cbl--CbyReDbaZeDb36qDbZRxDbmc3DbHx3DbT6BEbuMNEbeX5EbfOwFbAghGbTfmGbVGnGb8_qGb-hbHbQdgHbtf0Hbz77HbF_cIbZSrIbiYrIbUczIbvMIIbye1Ibo48Ibn5-IbZN_IbajzJbRhQJbvMWJb46YJbmQcKbXVtKb7rQKbYDALb6PSLbmlaMbgEjMbJLkMbM_qMboJsMbwFIMbW5XMblBeNbnOBNbX54NbEGgObX3iOb-vCObUd5ObH-mPbqjoPbPGJPbAQQPbGlYPbbu2Pb5r4Pb6dqQb8KuQbLzNQb1BSQbtwGRbe4TRboA1RbrOjSbg-jSbj7pSbsFjTbSRUTbDCZTb7CkUbb_sUb1xtUbFQEUb6lnVb2FIVbXeJVbyqXVbI6YVbWu-VbUmqWb4SAWbLWNWbzb3WbYGgXbrjrXbo-sXbQ1tXbVKBXbOhCXbrZXXbweYXbtgRYbHVdZbe0KZbD9c0bHlk0bD7p0b1Uu0b2x00bhWs1bSxA1bsKK1blQN1bfRQ1b2VY1bfXg2b-uz2blWE2bQ4W2bpH12bDkh3b2mh3blgp3b6F73bzw-3b_gU4bOz24bvNx5bbit6bdCw6b4mx6bJyK6b3kU6bTgN7b7t67bb5_7buVe8bEPw8bI1z8b18F8b9eP8bfYX8bZop9bpWA9b"
+
+/// One table with up to 512 keys that look alike.
+priv fn lookalike_text(n: u64) -> str {
+    let out = ""
+    for i in 0..n { out.push("${LOOKALIKES[i * 5..i * 5 + 5]} = 1\n") }
+    out
+}
+
+/// Limits that let every one of these texts through.
+priv const WIDE_OPEN: bloodytoml.Options = bloodytoml.Options { max_depth: 1_000_000, max_nodes: 100_000_000 }
+
+/// Steps the reader takes for a text, and then to look at every value once. Counted in the VM only.
+priv fn steps_to_read(r: Reader, text: [u8], options: bloodytoml.Options) -> u64 {
+    let scratch = bloodytoml.Scratch.new()
+    let before = std.perf.steps()
+    if (try scratch.parse_view(text, options)) is .Ok(root) {
+        let _ = walk(root)
+        if r == .ComparesAllKeys { let _ = compare_all(root) }
+    }
+    std.perf.steps() - before
+}
+
+/// Visits every node from its parent, through `next_sibling`, and finds every key again.
+priv fn walk(root: bloodytoml.Node) -> u64 {
+    let found: u64 = 0
+    while root.node(found) is .Some(n) {
+        found += 1
+        let child = n.at()
+        while child is .Some(c) {
+            if c.key() is .Some(key) && n.get(key).is_none() { return 0 }
+            child = c.next_sibling()
+        }
+    }
+    found
+}
+
+/// The mistake that rule 4 is about: looks at every pair of children.
+priv fn compare_all(root: bloodytoml.Node) -> u64 {
+    let pairs: u64 = 0
+    let id: u64 = 0
+    while root.node(id) is .Some(n) {
+        for i in 0..n.len() { for j in 0..i { if n.at(j).is_some() { pairs += 1 } } }
+        id += 1
+    }
+    pairs
+}
+
+/// Heap bytes that a new document takes to read a text.
+priv fn heap_to_read(r: Reader, way: Way, text: str, options: bloodytoml.Options) -> u64 {
+    let given = if r == .LimitsForgotten { WIDE_OPEN } else { options }
+    let before = std.perf.heap_bytes()
+    let doc = bloodytoml.Doc.new()
+    let scratch = bloodytoml.Scratch.new()
+    let read = match way {
+        .Parse | .Bytes => (try bloodytoml.parse(text, given)) is .Ok(_)
+        .Into | .BytesInto => (try doc.parse_into(text, given)) is .Ok(_)
+        .View => (try scratch.parse_view(text, given)) is .Ok(_)
+    }
+    let after = std.perf.heap_bytes()
+    // Nobody can leave out the reading when its answer is used.
+    if read && doc.node_count() == 0 { 0 } else { after - before }
+}
+
+/// Rule 4: twice the text costs about twice as much. `most` is what may be allowed for twice, in
+/// percent of the cost for once.
+priv fn grows_with_text(shape: Slow, once: u64, twice: u64, most: u64) -> Option<str> {
+    if twice * 100 <= once * most { .None } else { .Some("${shape}: ${once}, and for twice the text ${twice}\n") }
+}
+
+/// Rule 4: a limit is looked at before memory is taken. So a text far over a limit takes almost none.
+/// `copies`: whether this way of reading may take a copy of a text that is short enough.
+priv fn stops_early(r: Reader, way: Way, copies: bool) -> Option<str> {
+    let many = "a = [${"1, ".repeat(100_000)}]"
+    let deep = "a = ${"[".repeat(100_000)}"
+    let copy = if copies { 3 * many.len() } else { 0 }
+    let large = heap_to_read(r, way, many, bloodytoml.Options { max_input_bytes: 1000 })
+    if large > 2000 { return .Some("${way}: ${large} heap bytes for a text that is too large") }
+    let nodes = heap_to_read(r, way, many, bloodytoml.Options { max_nodes: 100 })
+    if nodes > copy + 100_000 { return .Some("${way}: ${nodes} heap bytes for 100 values") }
+    let depth = heap_to_read(r, way, deep, bloodytoml.Options { max_depth: 100 })
+    if depth > copy + 100_000 { return .Some("${way}: ${depth} heap bytes for 100 levels") }
+    .None
+}

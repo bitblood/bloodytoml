@@ -1,0 +1,180 @@
+/// The four forms of a date or time.
+namespace bloodytoml
+
+@derive(Copy, Eq, Show)
+priv enum Form { Offset, Local, Date, Time }
+
+/// A date, a time, or both, with or without the distance from UTC.
+@sealed
+@derive(Copy, Eq)
+pub struct DateTime {
+    priv form: Form
+    priv date: std.time.Date
+    priv time: std.time.TimeOfDay
+    /// Second 60 of a leap second. `time` holds 59 then, because `std.time` has no leap seconds.
+    priv leap: bool
+    /// Minutes ahead of UTC.
+    priv offset: i64
+}
+
+/// Reads exactly one date or time as TOML 1.1 writes it.
+pub fn DateTime.parse(text: str) -> Option<DateTime> {
+    let (value, end) = take_datetime(text, 0, .V1_1)?
+    if end == text.len() { .Some(value) } else { .None }
+}
+
+/// Nothing for a time alone.
+pub fn DateTime.date(d: DateTime) -> Option<std.time.Date> { if d.form == .Time { .None } else { .Some(d.date) } }
+
+/// Nothing for a date alone. A leap second is given as second 59.
+pub fn DateTime.time(d: DateTime) -> Option<std.time.TimeOfDay> { if d.form == .Date { .None } else { .Some(d.time) } }
+
+/// Minutes ahead of UTC. Nothing for a local date or time.
+pub fn DateTime.offset(d: DateTime) -> Option<i64> { if d.form == .Offset { .Some(d.offset) } else { .None } }
+
+impl Show for DateTime {
+    fn show(d: DateTime, mut out: str) {
+        if d.form != .Time { std.time.push_date(mut out, d.date) }
+        if d.form == .Offset || d.form == .Local { out.push("T") }
+        if d.form != .Date { push_clock(mut out, d) }
+        if d.form == .Offset {
+            if d.offset == 0 {
+                out.push("Z")
+            } else {
+                let ahead = d.offset.unsigned_abs()
+                out.push(if d.offset < 0 { "-" } else { "+" })
+                out.push(two_digits(ahead / 60))
+                out.push(":")
+                out.push(two_digits(ahead % 60))
+            }
+        }
+    }
+}
+
+priv fn push_clock(mut out: str, d: DateTime) {
+    let text = "${d.time}"
+    if d.leap {
+        out.push(text[0..6])
+        out.push("60")
+        out.push(text[8..text.len()])
+    } else {
+        out.push(text)
+    }
+}
+
+priv fn two_digits(value: u64) -> str { if value < 10 { "0${value}" } else { "${value}" } }
+
+/// Reads a date or time at `at` and answers where it ends. Nothing when it is not one.
+priv fn take_datetime(b: [u8], at: u64, spec: Spec) -> Option<(DateTime, u64)> {
+    let midnight = std.time.TimeOfDay { hour: 0, minute: 0, second: 0, nano: 0 }
+    let day = std.time.Date { year: 0, month: 1, day: 1 }
+    if at + 2 < b.len() && b[at + 2] == ':' {
+        let (time, leap, end) = take_time(b, at, spec)?
+        return .Some((DateTime { form: .Time, date: day, time: time, leap: leap, offset: 0 }, end))
+    }
+    let date = take_date(b, at)?
+    let mark = at + 10
+    let only_date = DateTime { form: .Date, date: date, time: midnight, leap: false, offset: 0 }
+    if mark >= b.len() { return .Some((only_date, mark)) }
+    // A space only starts a time when a digit follows, otherwise it ends the date.
+    let spaced = b[mark] == ' ' && mark + 1 < b.len() && is_digit(b[mark + 1])
+    if b[mark] != 'T' && b[mark] != 't' && !spaced { return .Some((only_date, mark)) }
+    let (time, leap, end) = take_time(b, mark + 1, spec)?
+    let local = DateTime { form: .Local, date: date, time: time, leap: leap, offset: 0 }
+    if end >= b.len() {
+        if leap && !valid_leap_second(date, time, .None) { return .None }
+        return .Some((local, end))
+    }
+    let sign = b[end]
+    if sign == 'Z' || sign == 'z' {
+        if leap && !valid_leap_second(date, time, .Some(0)) { return .None }
+        return .Some((DateTime { form: .Offset, date: date, time: time, leap: leap, offset: 0 }, end + 1))
+    }
+    if sign != '+' && sign != '-' {
+        if leap && !valid_leap_second(date, time, .None) { return .None }
+        return .Some((local, end))
+    }
+    let hours = take_digits(b, end + 1, 2)?
+    if end + 3 >= b.len() || b[end + 3] != ':' { return .None }
+    let minutes = take_digits(b, end + 4, 2)?
+    if hours > 23 || minutes > 59 { return .None }
+    let ahead = (hours * 60 + minutes).to_i64()
+    let offset = if sign == '-' { -ahead } else { ahead }
+    if leap && !valid_leap_second(date, time, .Some(offset)) { return .None }
+    .Some((DateTime { form: .Offset, date: date, time: time, leap: leap, offset: offset }, end + 6))
+}
+
+priv fn days_in_month(year: i32, month: u8) -> u8 {
+    match month {
+        4 | 6 | 9 | 11 => 30
+        2 => if year % 4 == 0 && (year % 100 != 0 || year % 400 == 0) { 29 } else { 28 }
+        _ => 31
+    }
+}
+
+/// RFC 3339 §5.7: a positive leap second can occur only at the end of a UTC month.
+priv fn valid_leap_second(date: std.time.Date, time: std.time.TimeOfDay, offset: Option<i64>) -> bool {
+    let month: u8 = date.month
+    let day: u8 = date.day
+    let hour: u8 = time.hour
+    let min: u8 = time.minute
+    let last = days_in_month(date.year, month)
+    let minute = hour.to_i64() * 60 + min.to_i64()
+    let .Some(east) = offset else {
+        return day == last || (day == 1 && minute < 1439)
+    }
+    let utc = minute - east
+    (day == last && utc == 1439) || (day == 1 && utc == -1)
+}
+
+priv fn take_date(b: [u8], at: u64) -> Option<std.time.Date> {
+    if at + 10 > b.len() || b[at + 4] != '-' || b[at + 7] != '-' { return .None }
+    let year = take_digits(b, at, 4)?.to_i32()
+    let month = std.time.Month.check(take_digits(b, at + 5, 2)?.to_u8())?
+    let day = std.time.Day.check(take_digits(b, at + 8, 2)?.to_u8())?
+    (try std.time.date(year, month, day)).ok()
+}
+
+/// Answers the time, whether it is a leap second, and where it ends.
+priv fn take_time(b: [u8], at: u64, spec: Spec) -> Option<(std.time.TimeOfDay, bool, u64)> {
+    let hour = std.time.Hour.check(take_digits(b, at, 2)?.to_u8())?
+    if at + 2 >= b.len() || b[at + 2] != ':' { return .None }
+    let minute = std.time.Minute.check(take_digits(b, at + 3, 2)?.to_u8())?
+    let end = at + 5
+    if end >= b.len() || b[end] != ':' {
+        if spec == .V1_0 { return .None }
+        return .Some((std.time.TimeOfDay { hour: hour, minute: minute, second: 0, nano: 0 }, false, end))
+    }
+    let second = take_digits(b, end + 1, 2)?.to_u8()
+    if second > 60 { return .None }
+    end += 3
+    let nano: u32 = 0
+    if end < b.len() && b[end] == '.' {
+        let from = end + 1
+        end = from
+        // Digits after the ninth are cut off, as the specification asks.
+        let unit: u32 = 100_000_000
+        while end < b.len() && is_digit(b[end]) {
+            nano += (b[end] - '0').to_u32() * unit
+            unit = unit / 10
+            end += 1
+        }
+        if end == from { return .None }
+    }
+    let shown = std.time.Second.check(if second == 60 { 59 } else { second })?
+    let fraction = std.time.Nano.check(nano)?
+    .Some((std.time.TimeOfDay { hour: hour, minute: minute, second: shown, nano: fraction }, second == 60, end))
+}
+
+priv fn is_digit(c: u8) -> bool { c >= '0' && c <= '9' }
+
+/// Reads exactly `count` digits.
+priv fn take_digits(b: [u8], at: u64, count: u64) -> Option<u64> {
+    if at + count > b.len() { return .None }
+    let value: u64 = 0
+    for i in at..at + count {
+        if !is_digit(b[i]) { return .None }
+        value = value * 10 + (b[i] - '0').to_u64()
+    }
+    .Some(value)
+}

@@ -1,0 +1,365 @@
+/// Rule 8 with random texts: an edit changes one place, and says what was asked for.
+///
+/// The expected values are worked out on [[Value]], without any text. Comments are found by a small
+/// reader of their own. Neither knows how the editor works.
+namespace bloodytoml
+
+/// A value and everything in it, without the text.
+priv fn model_of(node: Node) -> Value {
+    match node.kind() {
+        .Str => .Str(node.as_str() ?? "")
+        .Int => .Int(node.as_i64() ?? 0)
+        .Float => .Float(node.as_f64() ?? 0.0)
+        .Bool => .Bool(node.as_bool() ?? false)
+        .DateTime => if node.as_datetime() is .Some(moment) { .DateTime(moment) } else { .Str("no moment") }
+        .Array => {
+            let items: Vec<Value> = []
+            for i in 0..node.len() { if node.at(i) is .Some(child) { items.push(model_of(child)) } }
+            .Array(move items)
+        }
+        .Table => {
+            let table = Table.new()
+            for i in 0..node.len() {
+                if node.at(i) is .Some(child) { let _ = table.insert(child.key() ?? "", model_of(child)) }
+            }
+            .Table(move table)
+        }
+    }
+}
+
+/// What a test asks for, at the end of a name.
+priv enum Wish {
+    Put { value: Value }
+    Take
+    Insert { index: u64, value: Value }
+    Rename { key: str }
+}
+
+/// What the values are when the wish is granted.
+priv fn granted(value: Value, steps: [Step], wish: Wish) -> Value {
+    if steps.is_empty() {
+        let .Array { items: old } = value else { return value.clone() }
+        let .Insert { index, value: new } = wish else { return value.clone() }
+        let items: Vec<Value> = []
+        for i in 0..old.len() + 1 {
+            if i == index { items.push(new.clone()) }
+            if i < old.len() { items.push(old[i].clone()) }
+        }
+        return .Array(move items)
+    }
+    let last = steps.len() == 1 && !(wish is .Insert { .. })
+    match steps[0] {
+        .Index { index } => {
+            let old: Vec<Value> = if value is .Array { items } { items.clone() } else { [] }
+            let place = if index < 0 { old.len() - index.unsigned_abs() } else { index.unsigned_abs() }
+            let items: Vec<Value> = []
+            for i in 0..old.len() {
+                if i != place {
+                    items.push(old[i].clone())
+                } else if !last {
+                    items.push(granted(old[i], steps[1..steps.len()], wish))
+                } else if wish is .Put { value: new } {
+                    items.push(new.clone())
+                }
+            }
+            .Array(move items)
+        }
+        .Key { name } => {
+            let old = if value is .Table { table } { table.clone() } else { Table.new() }
+            let table = Table.new()
+            for i in 0..old.len() {
+                let key = old.entries[i].key
+                let child = old.entries[i].value
+                if key != name {
+                    let _ = table.insert(key.clone(), child.clone())
+                } else if !last {
+                    let _ = table.insert(key.clone(), granted(child, steps[1..steps.len()], wish))
+                } else if wish is .Put { value: new } {
+                    let _ = table.insert(key.clone(), new.clone())
+                } else if wish is .Rename { key: other } {
+                    let _ = table.insert(other.clone(), child.clone())
+                }
+            }
+            if old.get(name).is_none() {
+                let empty: Value = .Table(Table.new())
+                let new = if last { if wish is .Put { value: put } { put.clone() } else { empty } } else { granted(empty, steps[1..steps.len()], wish) }
+                let _ = table.insert(name.clone(), move new)
+            }
+            .Table(move table)
+        }
+    }
+}
+
+/// Whether both hold the same. The order of keys does not count, all bits of a float do.
+priv fn same_in_any_order(one: Value, other: Value) -> bool {
+    if one is .Float { value: a } {
+        if other is .Float { value: b } { return std.f64.to_bits(a) == std.f64.to_bits(b) || (a.is_nan() && b.is_nan()) }
+        return false
+    }
+    if one is .Array { items: a } {
+        let b: Vec<Value> = if other is .Array { items } { items.clone() } else { return false }
+        if a.len() != b.len() { return false }
+        for i in 0..a.len() { if !same_in_any_order(a[i], b[i]) { return false } }
+        return true
+    }
+    if one is .Table { table: a } {
+        let b = if other is .Table { table } { table.clone() } else { return false }
+        if a.len() != b.len() { return false }
+        for i in 0..a.len() {
+            let .Some(there) = b.get(a.entries[i].key) else { return false }
+            if !same_in_any_order(a.entries[i].value, there) { return false }
+        }
+        return true
+    }
+    one == other
+}
+
+/// The bytes of every string, number, boolean and date in the order of the text, without those in `but`.
+priv fn raw_leaves(doc: Doc, but: Option<u64>) -> Vec<str> {
+    let root = doc.root()
+    let found: Vec<str> = []
+    for id in 1..doc.node_count() {
+        let node = numbered(root, id)
+        let left_out = if but is .Some(gone) { is_below(node, gone) } else { false }
+        if !node.is_array() && !node.is_table() && !left_out { found.push(text_of(node.raw())) }
+    }
+    found
+}
+
+priv fn is_below(node: Node, id: u64) -> bool {
+    if node.id() == id { return true }
+    if node.parent() is .Some(up) { is_below(up, id) } else { false }
+}
+
+/// Every comment with the place of its `#`, found without the reader.
+priv fn comments_in(text: str) -> Vec<(u64, str)> {
+    let found: Vec<(u64, str)> = []
+    let b: [u8] = text
+    let at: u64 = 0
+    while at < b.len() {
+        let c = b[at]
+        if c == '#' {
+            let end = at
+            while end < b.len() && b[end] != '\n' && b[end] != '\r' { end += 1 }
+            found.push((at, text[at..end].clone()))
+            at = end
+        } else if c == '"' || c == '\'' {
+            let long = at + 2 < b.len() && b[at + 1] == c && b[at + 2] == c
+            at += if long { 3 } else { 1 }
+            while !(b[at] == c && (!long || (b[at + 1] == c && b[at + 2] == c))) { at += if c == '"' && b[at] == '\\' { 2 } else { 1 } }
+            at += if long { 3 } else { 1 }
+            // Up to two more quotes belong to the text of a long string.
+            while long && at < b.len() && b[at] == c { at += 1 }
+        } else {
+            at += 1
+        }
+    }
+    found
+}
+
+/// The value, header or bracket that ends last before `at`.
+priv fn node_before(doc: Doc, at: u64) -> u64 {
+    let root = doc.root()
+    let best: u64 = 0
+    let best_end: u64 = 0
+    for id in 1..doc.node_count() {
+        let node = numbered(root, id)
+        let span = node.span()
+        if span.start >= at { continue }
+        let end = if span.end <= at { span.end } else { span.start + 1 }
+        // The array around `[[a]]` ends where its first header does.
+        if end >= best_end && !(node.is_array() && node.style() == .Header) {
+            best = id
+            best_end = end
+        }
+    }
+    best
+}
+
+/// Checks that only comments on or in `gone` are missing now, and that the others kept their order.
+priv fn check_comments(doc: Doc, after: str, gone: Option<u64>) -> Option<str> {
+    let root = doc.root()
+    let now = comments_in(after)
+    let next: u64 = 0
+    for (at, note) in comments_in(text_of(doc.raw())) {
+        if next < now.len() && now[next].1 == note {
+            next += 1
+            continue
+        }
+        let may_go = if gone is .Some(id) { is_below(numbered(root, node_before(doc, at)), id) } else { false }
+        if !may_go { return .Some("lost comment $note") }
+    }
+    if next < now.len() { .Some("new or moved comment ${now[next].1}") } else { .None }
+}
+
+/// What is wrong with the text after an edit. `gone` is the node that was replaced or taken away.
+priv fn fault_after(before: Doc, editor: Editor, gone: Option<u64>, name: str, wish: Wish) -> Option<str> {
+    let steps = steps_of(name) catch { BadName { .. } => return .Some("bad name") }
+    let expected = granted(model_of(before.root()), steps, wish)
+    if !same_in_any_order(model_of(editor.root()), expected) { return .Some("other values") }
+    // The new value has other leaves, everything else has the same bytes in the same order.
+    let path = if wish is .Insert { index, .. } { "$name[$index]" } else { name.clone() }
+    let new: Option<u64> = .None
+    if !(wish is .Take) && !(wish is .Rename { .. }) {
+        let found = editor.root().find(path) catch { Error { .. } => .None }
+        if found is .Some(node) { new = .Some(node.id()) }
+    }
+    let left_out: Option<u64> = if wish is .Rename { .. } { .None } else { gone }
+    if raw_leaves(before, left_out) != raw_leaves(editor.doc, new) { return .Some("other bytes in a value") }
+    check_comments(before, editor.text(), left_out)
+}
+
+/// The arrays and inline tables around a node, down from the outermost. Nothing when it is not in one.
+priv fn outer_brackets(node: Node, itself: bool) -> Option<Span> {
+    let above: Option<Span> = if node.parent() is .Some(up) { outer_brackets(up, true) } else { .None }
+    if above.is_some() { return above }
+    if itself && node.style() == .Inline { .Some(node.span()) } else { .None }
+}
+
+/// How many bytes both have in common at the start, and how many of the rest at the end.
+priv fn common_ends(one: [u8], other: [u8]) -> (u64, u64) {
+    let shorter = std.num.min(one.len(), other.len())
+    let head: u64 = 0
+    while head < shorter && one[head] == other[head] { head += 1 }
+    let tail: u64 = 0
+    while tail < shorter - head && one[one.len() - 1 - tail] == other[other.len() - 1 - tail] { tail += 1 }
+    (head, tail)
+}
+
+/// Whether both have the same bytes before and behind `span` of the first one.
+priv fn same_around(one: [u8], span: Span, other: [u8]) -> bool {
+    let tail = one.len() - span.end
+    if other.len() < span.start + tail { return false }
+    std.bytes.eq(one[0..span.start], other[0..span.start]) && std.bytes.eq(one[span.end..one.len()], other[other.len() - tail..other.len()])
+}
+
+/// Whether every line of `few` stands in `all`, in this order.
+priv fn has_lines(all: str, few: str) -> bool {
+    let lines = all.replace("\u{feff}", "").split("\n")
+    let next: u64 = 0
+    for line in few.replace("\u{feff}", "").split("\n") {
+        while next < lines.len() && lines[next] != line { next += 1 }
+        // The last line of the text may have lost its line break, or got one.
+        if next == lines.len() && !line.is_empty() { return false }
+        next += 1
+    }
+    true
+}
+
+/// What is wrong with the bytes outside of the place that was changed.
+priv fn fault_outside(before: Doc, after: str, place: Node, wish: Wish, new: bool) -> Option<str> {
+    let old = before.raw()
+    let adds = new || wish is .Insert { .. }
+    if !new && wish is .Put { .. } && place.style() != .Inline && !place.is_table() && !place.is_array() {
+        return if same_around(old, place.span(), after) { .None } else { .Some("bytes around the value") }
+    }
+    if outer_brackets(place, adds) is .Some(span) {
+        return if same_around(old, span, after) { .None } else { .Some("bytes around the brackets") }
+    }
+    if adds {
+        let (head, tail) = common_ends(old, after)
+        return if head + tail >= old.len() { .None } else { .Some("more than one place") }
+    }
+    let alone = if place.parent() is .Some(up) { up.len() == 1 && up.id() > 0 } else { false }
+    if wish is .Take && !alone && !has_lines(text_of(old), after) { return .Some("another line") }
+    .None
+}
+
+/// One edit of a random kind. Answers what is wrong afterwards, with the texts.
+priv fn random_edit(mut s: Sampler, mut editor: Editor) -> str {
+    let text = editor.text()
+    let options = editor.options
+    let before = parse(text, options) catch { Error { .. } => return "no TOML before" }
+    let root = before.root()
+    let node = numbered(root, sample_pick(mut s, before.node_count()))
+    let kind = sample_pick(mut s, 8)
+    // Half of the edits of arrays go to one.
+    if kind == 3 || kind == 4 { if node.parent() is .Some(up) { if up.is_array() { node = numbered(root, up.id()) } } }
+    let name = node.path()
+    let new = false
+    let wish: Wish = .Take
+    let result: Result<(), EditError> = .Ok(())
+    let refusals: Vec<EditErrorKind> = []
+    let above = numbered(root, if node.parent() is .Some(up) { up.id() } else { 0 })
+    match kind {
+        0 | 1 | 2 => {
+            for i in 0..sample_pick(mut s, 3) {
+                if i == 0 && !node.is_table() { break }
+                let key = sample_plain_key(mut s)
+                if !new && node.get(key).is_some() { break }
+                name = if name.is_empty() { quote_key(key) } else { "$name.${quote_key(key)}" }
+                new = true
+            }
+            if name.is_empty() { return "" }
+            if !new && above.is_array() && above.style() == .Header { refusals.push(.OnlyTables) }
+            if kind == 0 {
+                let raw = sample_raw(mut s, 3)
+                result = try editor.set_raw(name, raw)
+                let read = try parse("_ = $raw", options)
+                let value: Value = match read {
+                    .Ok(doc) => model_of(numbered(doc.root(), 1))
+                    .Err(_) => {
+                        if !(result is .Err(EditError { kind: .BadValue { .. }, .. })) { return "took the wrong value $raw" }
+                        return if editor.text() == text { "" } else { "a refused value changed the text" }
+                    }
+                }
+                if value is .Table { .. } { refusals.clear() }
+                wish = .Put(move value)
+            } else {
+                let value = if sample_pick(mut s, 3) == 0 { sample_table(mut s, 0) } else { sample_value(mut s, 0) }
+                if value is .Table { .. } { refusals.clear() }
+                result = try editor.set(name, value)
+                wish = .Put(move value)
+            }
+        }
+        3 | 4 => {
+            if name.is_empty() { return "" }
+            let index = if kind == 3 { node.len() } else { sample_pick(mut s, node.len() + 1) }
+            let value = if sample_pick(mut s, 2) == 0 { sample_table(mut s, 1) } else { sample_value(mut s, 1) }
+            if !node.is_array() { refusals.push(.NotAnArray) }
+            if node.style() == .Header && !(value is .Table { .. }) { refusals.push(.OnlyTables) }
+            result = if kind == 3 { try editor.push(name, value) } else { try editor.insert(name, index, value) }
+            wish = .Insert { index: index, value: move value }
+        }
+        5 | 6 => {
+            if name.is_empty() { return "" }
+            result = match try editor.remove(name) {
+                .Ok(true) => .Ok(())
+                .Ok(false) => return "found nothing at $name in:\n$text"
+                .Err(e) => .Err(e.clone())
+            }
+        }
+        _ => {
+            if name.is_empty() { return "" }
+            let key = sample_plain_key(mut s)
+            if node.key_bytes().is_none() { refusals.push(.NoKey) } else if !node.key_is(key) && above.get(key).is_some() { refusals.push(.KeyTaken) }
+            result = try editor.rename(name, key)
+            wish = .Rename(move key)
+        }
+    }
+    let after = editor.text()
+    let story = "at $name\n--- before\n$text\n--- after\n$after\n"
+    if result is .Err(e) {
+        if after != text { return "changed the text and failed $story" }
+        for refusal in refusals { if refusal == e.kind { return "" } }
+        return "failed with $e $story"
+    }
+    if !refusals.is_empty() { return "did not refuse $story" }
+    let gone: Option<u64> = if new || wish is .Insert { .. } { .None } else { .Some(node.id()) }
+    if after != text {
+        if fault_after(before, editor, gone, name, wish) is .Some(fault) { return "$fault $story" }
+        if fault_outside(before, after, node, wish, new) is .Some(fault) { return "$fault $story" }
+    } else if fault_after(before, editor, gone, name, wish) is .Some("other values") {
+        return "changed nothing $story"
+    }
+    // The reader agrees that this is the text the editor shows.
+    let again = parse(after, options) catch { Error { .. } => return "no TOML $story" }
+    if again.node_count() != editor.doc.node_count() { "another document $story" } else { "" }
+}
+
+test "random edits change one place and keep every other value and comment" (seed: u64) {
+    let s = sampler(seed)
+    let options = Options { spec: if sample_pick(mut s, 4) == 0 { .V1_0 } else { .V1_1 } }
+    let editor = Editor.open(sample_text(mut s, 12, options), options)?
+    for _ in 0..3 { assert random_edit(mut s, mut editor) == "" }
+}

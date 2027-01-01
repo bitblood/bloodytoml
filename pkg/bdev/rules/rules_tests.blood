@@ -1,0 +1,167 @@
+namespace bloodytoml_rules
+
+// One test per rule. A seed draws many texts, because a run of many seeds costs more than a run of
+// many texts. `fuzz.sh` runs the same tests with more seeds.
+
+/// Texts a seed draws.
+const EACH: u64 = 200
+
+/// Holds a rule against many texts. Answers what broke, or nothing.
+///
+/// Compare the answer in the test itself: only there does a failed `assert` show both sides. And no
+/// `dbg` in here, because one in the test code makes every seed a process of its own.
+fn each(seed: u64, rule: (mut std.Tape) -> Option<str>) -> str {
+    for i in 0..EACH {
+        let t = std.tape.fresh(seed * EACH + i)
+        if rule(mut t) is .Some(why) { return "text ${i}: ${why}" }
+    }
+    ""
+}
+
+/// Holds a rule that only looks at the bytes. Answers with the smallest text that breaks it.
+fn hold(text: [u8], rule: ([u8]) -> Option<str>) -> Option<str> {
+    if rule(text).is_none() { return .None }
+    let small = smallest(text, rule)
+    .Some("${as_literal(small)}: ${rule(small) ?? ""}")
+}
+
+fn draw_spec(mut t: std.Tape) -> bloodytoml.Spec { if t.pick(3) == 0 { .V1_0 } else { .V1_1 } }
+
+fn draw_made(mut t: std.Tape) -> Made {
+    let spec = draw_spec(mut t)
+    let size = t.pick(24)
+    make(mut t, spec, size)
+}
+
+fn draw_way(mut t: std.Tape) -> Way { WAYS[t.pick(5)] }
+
+test "R0 a text means what its maker meant" (seed: u64) {
+    let broken = each(seed) { t =>
+        let made = draw_made(mut t)
+        let why = reads_as_made(.Sound, draw_way(mut t), made)?
+        .Some("${as_literal(made.text)}: ${why}")
+    }
+    assert broken == ""
+}
+
+test "R0 a wrong text is refused for the rule it breaks" (seed: u64) {
+    let broken = each(seed) { t =>
+        let spec = draw_spec(mut t)
+        let size = t.pick(10)
+        let wrong = draw_wrong(mut t, spec, size)
+        let why = refuses_wrong(.Sound, draw_way(mut t), wrong)?
+        .Some("${as_literal(wrong.text)}: ${why}")
+    }
+    assert broken == ""
+}
+
+test "R1 every function of every node answers for a right text" (seed: u64) {
+    let broken = each(seed) { t =>
+        let made = draw_made(mut t)
+        hold(made.text) { text => takes_any_bytes(.Sound, text, made.spec) }
+    }
+    assert broken == ""
+}
+
+test "R1 any bytes give a document or an error" (seed: u64) {
+    let broken = each(seed) { t =>
+        let spec = draw_spec(mut t)
+        hold(draw_bytes(mut t, spec)) { text => takes_any_bytes(.Sound, text, spec) }
+    }
+    assert broken == ""
+}
+
+test "R1 a damaged official text gives a document or an error, and the same in both readers" (seed: u64) {
+    let cases = bloodytoml_suite.cases()
+    let broken = each(seed) { t =>
+        let spec = draw_spec(mut t)
+        let whole = t.pick(cases.len())
+        let text = damaged(mut t, cases[whole].text)
+        let why = hold(text, { text => takes_any_bytes(.Sound, text, spec) }) ?? hold(text, { text => both_agree(.Sound, text, spec) }) ?? ""
+        if why.is_empty() { .None } else { .Some(why) }
+    }
+    assert broken == ""
+}
+
+test "R2 every way of reading gives the same" (seed: u64) {
+    let broken = each(seed) { t =>
+        let options = bloodytoml.Options { spec: draw_spec(mut t), hash_seed: t.pick(1000) }
+        let before = draw_bytes(mut t, options.spec)
+        let text = if t.bool() { std.bytes.of_str(draw_made(mut t).text) } else { draw_bytes(mut t, options.spec) }
+        hold(text) { text => reads_the_same_way(.Sound, before, text, options) }
+    }
+    assert broken == ""
+}
+
+test "R3 a 1.1 reader reads every 1.0 text alike" (seed: u64) {
+    let broken = each(seed) { t =>
+        let text = if t.pick(3) == 0 { std.bytes.of_str(make(mut t, .V1_0, 16).text) } else { draw_bytes(mut t, .V1_0) }
+        hold(text) { text => newer_reads_older(.Sound, text) }
+    }
+    assert broken == ""
+}
+
+test "R3 a 1.0 reader stops where a text needs 1.1" (seed: u64) {
+    let broken = each(seed) { t =>
+        let made = make(mut t, .V1_1, 16)
+        let why = older_refuses_newer(.Sound, made)?
+        .Some("${as_literal(made.text)}: ${why}")
+    }
+    assert broken == ""
+}
+
+test "R4 a text up to a limit is read and one over it is refused" (seed: u64) {
+    let broken = each(seed) { t =>
+        let made = draw_made(mut t)
+        let why = keeps_limits(.Sound, draw_way(mut t), made)?
+        .Some("${as_literal(made.text)}: ${why}")
+    }
+    assert broken == ""
+}
+
+test "both readers agree on made texts" (seed: u64) {
+    let broken = each(seed) { t =>
+        let made = draw_made(mut t)
+        hold(made.text) { text => both_agree(.Sound, text, made.spec) }
+    }
+    assert broken == ""
+}
+
+test "both readers agree on damaged texts" (seed: u64) {
+    let broken = each(seed) { t =>
+        let spec = draw_spec(mut t)
+        hold(draw_bytes(mut t, spec)) { text => both_agree(.Sound, text, spec) }
+    }
+    assert broken == ""
+}
+
+test "both readers agree on wrong texts" (seed: u64) {
+    let broken = each(seed) { t =>
+        let spec = draw_spec(mut t)
+        let size = t.pick(10)
+        hold(draw_wrong(mut t, spec, size).text) { text => both_agree(.Sound, text, spec) }
+    }
+    assert broken == ""
+}
+
+/// All 216,000 texts of three lines that open or fill tables. A seed takes a sixtieth of them.
+test "both readers agree on every text of three lines about tables" (seed: u64) {
+    let lines = table_lines()
+    let first = lines[seed % lines.len()].clone()
+    let broken = ""
+    for second in lines {
+        for third in lines {
+            let text = "${first}${second}${third}"
+            if both_agree(.Sound, text, .V1_1) is .Some(why) { broken = "${as_literal(text)}: ${why}" }
+        }
+    }
+    assert broken == ""
+}
+
+test "both readers agree on the official suite" {
+    let broken = ""
+    for c in bloodytoml_suite.cases() {
+        for spec in c.versions() { if both_agree(.Sound, c.text, spec) is .Some(why) { broken.push("${c.name} as ${spec}: ${why}\n") } }
+    }
+    assert broken == ""
+}

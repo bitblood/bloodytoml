@@ -1,0 +1,15 @@
+namespace bloodytoml_testkit_consumer
+
+test "external consumer uses bloodytoml_testkit through test_deps" {
+    let h = bloodytoml_testkit.harness_v1_1()
+    let sample = bloodytoml_testkit.server_config()
+    assert read_server_port(sample)? == 8080
+
+    let _ = h.assert_parses(sample)
+    let _ = h.assert_emit_roundtrip(sample)
+    let _ = h.assert_format_stable(bloodytoml_testkit.commented_document())
+    bloodytoml_testkit.check_full_document_contract(sample)
+
+    let h10 = bloodytoml_testkit.harness_v1_0()
+    let _ = h10.assert_parse_error("t = { a = 1, }\n", .NeedsNewerSpec)
+}

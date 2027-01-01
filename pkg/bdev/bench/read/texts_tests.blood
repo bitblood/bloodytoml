@@ -1,0 +1,12 @@
+namespace bloodytoml_bench
+
+test "both packages accept every text, so each benchmark measures something" {
+    let texts = [
+        std.bytes.of_str(PROJECT), lock_file(), nested_tables(), integers(), floats(), dates(),
+        long_strings(), escapes(), many_keys(), dotted_keys(), comments(),
+    ]
+    for i in 0..texts.len() {
+        assert bloodytoml.parse(texts[i])?.node_count() > 1
+        assert (try toml.parse_bytes(texts[i])).is_ok()
+    }
+}

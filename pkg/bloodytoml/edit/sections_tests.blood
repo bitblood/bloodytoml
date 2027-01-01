@@ -1,0 +1,327 @@
+namespace bloodytoml
+
+test "a new key goes below the last pair of its table, indented like it" {
+    let text = """
+        # Top
+        [server]
+          host = "x" # keep
+          port = 80
+          # retry = 3
+
+        # The database
+        [db]
+        url = "y"
+
+        """
+    assert edited(text, { e =>
+        e.set("server.wait", .Int(30))?
+        e.set("db.\"max size\"", .Int(5))?
+    })? == """
+        # Top
+        [server]
+          host = "x" # keep
+          port = 80
+          wait = 30
+          # retry = 3
+
+        # The database
+        [db]
+        url = "y"
+        "max size" = 5
+
+        """
+}
+
+test "a new key in a table without pairs goes below the comments under its header" {
+    let text = "  [a] # a\n  # about a\n\n[b]\n# about c\n[c]"
+    assert edited(text, { e => e.set("a.x", .Int(1))? })? == "  [a] # a\n  # about a\n  x = 1\n\n[b]\n# about c\n[c]"
+    assert edited(text, { e => e.set("b.x", .Int(1))? })? == "  [a] # a\n  # about a\n\n[b]\nx = 1\n# about c\n[c]"
+    assert edited(text, { e => e.set("c.x", .Int(1))? })? == "  [a] # a\n  # about a\n\n[b]\n# about c\n[c]\nx = 1"
+}
+
+test "a table is found wherever its header stands" {
+    let text = "[a.b]\nx = 1\n\n[z]\n\n[a]\ny = 2\n\n[a.c]\n"
+    assert edited(text, { e => e.set("a.new", .Int(3))? })? == "[a.b]\nx = 1\n\n[z]\n\n[a]\ny = 2\nnew = 3\n\n[a.c]\n"
+    assert edited(text, { e => e.set("a.b.new", .Int(3))? })? == "[a.b]\nx = 1\nnew = 3\n\n[z]\n\n[a]\ny = 2\n\n[a.c]\n"
+    assert edited(text, { e => e.set("a", table_with([("k", .Int(3))]))? })? == "[z]\n\n[a]\nk = 3\n"
+    assert edited(text, { e => assert e.remove("a")? })? == "[z]\n"
+}
+
+test "a new key at the top goes below the last pair there" {
+    let text = "a = 1\n# note\n\n# about t\n[t]\nx = 1\n"
+    assert edited(text, { e => e.set("b", .Int(2))? })? == "a = 1\nb = 2\n# note\n\n# about t\n[t]\nx = 1\n"
+    assert edited("a = [\n  1\n]", { e => e.set("b", .Int(2))? })? == "a = [\n  1\n]\nb = 2"
+    assert edited("a=1\r\n", { e => e.set("b", .Int(2))? })? == "a=1\r\nb=2\r\n"
+}
+
+test "a new key at a top without pairs goes before the first header and its comments" {
+    let text = "# License\n\n# about t\n[t]\n"
+    assert edited(text, { e => e.set("a", .Int(1))? })? == "# License\n\na = 1\n\n# about t\n[t]\n"
+    assert edited("# about t\n[t]\n", { e => e.set("a", .Int(1))? })? == "a = 1\n\n# about t\n[t]\n"
+    assert edited("\u{feff}[t]\n", { e => e.set("a", .Int(1))? })? == "\u{feff}a = 1\n\n[t]\n"
+}
+
+test "a new key in a text without any goes to its end" {
+    assert edited("", { e => e.set("a", .Int(1))? })? == "a = 1\n"
+    assert edited("\u{feff}", { e => e.set("a", .Int(1))? })? == "\u{feff}a = 1\n"
+    assert edited("# only\n", { e => e.set("a", .Int(1))? })? == "# only\na = 1\n"
+    assert edited("# only", { e => e.set("a", .Int(1))? })? == "# only\na = 1\n"
+    assert edited("# License\r\n\r\n", { e => e.set("a", .Int(1))? })? == "# License\r\n\r\na = 1\r\n"
+}
+
+test "a new key next to dotted keys is one more dotted key" {
+    let text = "[t]\nb . 'x y'.c = 1 # c\nb.\"x y\".d=2\n# more\ne = 3\n\n[t.b.f]\ng = 1\n"
+    assert edited(text, { e => e.set("t.b.'x y'.h.i", .Int(4))? })? ==
+        "[t]\nb . 'x y'.c = 1 # c\nb.\"x y\".d=2\nb.\"x y\".h.i=4\n# more\ne = 3\n\n[t.b.f]\ng = 1\n"
+    assert edited(text, { e => e.set("t.b.k", table_with([("l", .Int(5))]))? })? ==
+        "[t]\nb . 'x y'.c = 1 # c\nb.\"x y\".d=2\nb.k={ l = 5 }\n# more\ne = 3\n\n[t.b.f]\ng = 1\n"
+}
+
+test "a table that is not there yet goes behind its last sibling" {
+    let text = """
+        [a]
+        x = 1
+
+        [a.b]
+        y = 2
+        # end of b
+
+        # about z
+        [z]
+        w = 3
+
+        """
+    assert edited(text, { e => e.set("a.c.d", .Int(4))? })? == """
+        [a]
+        x = 1
+
+        [a.b]
+        y = 2
+        # end of b
+
+        [a.c]
+        d = 4
+
+        # about z
+        [z]
+        w = 3
+
+        """
+    // Without a sibling behind the table around it.
+    assert edited(text, { e => e.set("a.b.c.d", .Int(4))? })? == """
+        [a]
+        x = 1
+
+        [a.b]
+        y = 2
+        # end of b
+
+        [a.b.c]
+        d = 4
+
+        # about z
+        [z]
+        w = 3
+
+        """
+    // And at the end when that is the whole text.
+    assert edited(text, { e => e.set("n.\"m o\".d", .Int(4))? })? == """
+        [a]
+        x = 1
+
+        [a.b]
+        y = 2
+        # end of b
+
+        # about z
+        [z]
+        w = 3
+
+        [n."m o"]
+        d = 4
+
+        """
+}
+
+test "a table that is not there yet needs no line break at the end and no blank lines" {
+    assert edited("", { e => e.set("a.b", .Int(1))? })? == "[a]\nb = 1\n"
+    assert edited("x = 1", { e => e.set("a.b", .Int(1))? })? == "x = 1\n\n[a]\nb = 1"
+    assert edited("# only\n\n", { e => e.set("a.b", .Int(1))? })? == "# only\n\n[a]\nb = 1\n\n"
+    assert edited("[a]\r\n[z]\r\n", { e => e.set("a.b.c", .Int(1))? })? == "[a]\r\n\r\n[a.b]\r\nc = 1\r\n\r\n[z]\r\n"
+}
+
+test "a table that is only part of longer headers gets its own before the first of them" {
+    let text = "v = 1\n\n# about b\n[a.b]\nx = 1\n\n[a.c.d]\ny = 1\n"
+    assert edited(text, { e => e.set("a.z", .Int(2))? })? ==
+        "v = 1\n\n[a]\nz = 2\n\n# about b\n[a.b]\nx = 1\n\n[a.c.d]\ny = 1\n"
+    assert edited(text, { e => e.set("a.c.z", .Int(2))? })? ==
+        "v = 1\n\n# about b\n[a.b]\nx = 1\n\n[a.c]\nz = 2\n\n[a.c.d]\ny = 1\n"
+    assert edited("\u{feff}[a.b]\n", { e => e.set("a.z", .Int(2))? })? == "\u{feff}[a]\nz = 2\n\n[a.b]\n"
+    assert edited("# License\n\n[a.b]", { e => e.set("a.z", .Int(2))? })? == "# License\n\n[a]\nz = 2\n\n[a.b]"
+}
+
+test "a table as a new value gets a header, and its own tables stay on one line" {
+    let server = table_with([("port", .Int(80)), ("tls", table_with([("on", .Bool(true))])), ("hosts", .Array([.Str("x")]))])
+    let text = "a = 1\n\n  [servers.a]\n    port = 1\n"
+    assert edited(text, { e => e.set("servers.b", server)? })? ==
+        "a = 1\n\n  [servers.a]\n    port = 1\n\n  [servers.b]\n    port = 80\n    tls = { on = true }\n    hosts = [\"x\"]\n"
+    assert edited("[a]\n", { e => e.set("b", table_with([]))? })? == "[a]\n\n[b]\n"
+}
+
+test "new tables below one element of an array stay in this element" {
+    let text = "[[a]]\nx = 1\n\n[[a]]\nx = 2\n[a.b]\ny = 3\n\n[c]\n"
+    assert edited(text, { e => e.set("a[0].d.z", .Int(4))? })? ==
+        "[[a]]\nx = 1\n\n[a.d]\nz = 4\n\n[[a]]\nx = 2\n[a.b]\ny = 3\n\n[c]\n"
+    assert edited(text, { e => e.set("a[1].d.z", .Int(4))? })? ==
+        "[[a]]\nx = 1\n\n[[a]]\nx = 2\n[a.b]\ny = 3\n\n[a.d]\nz = 4\n\n[c]\n"
+    assert edited(text, { e => e.set("a[0].z", .Int(4))? })? ==
+        "[[a]]\nx = 1\nz = 4\n\n[[a]]\nx = 2\n[a.b]\ny = 3\n\n[c]\n"
+}
+
+test "push and insert add tables to an array made of headers" {
+    let text = "  [[a]] # one\n    x = 1\n\n[b]\n\n# two\n[[a]]\n[a.c]\ny = 2\n\n[d]\n"
+    let item = table_with([("x", .Int(9))])
+    assert edited(text, { e => e.push("a", item)? })? ==
+        "  [[a]] # one\n    x = 1\n\n[b]\n\n# two\n[[a]]\n[a.c]\ny = 2\n\n[[a]]\nx = 9\n\n[d]\n"
+    assert edited(text, { e => e.insert("a", 0, item)? })? ==
+        "  [[a]]\n    x = 9\n\n  [[a]] # one\n    x = 1\n\n[b]\n\n# two\n[[a]]\n[a.c]\ny = 2\n\n[d]\n"
+    assert edited(text, { e => e.insert("a", 1, item)? })? ==
+        "  [[a]] # one\n    x = 1\n\n[b]\n\n[[a]]\nx = 9\n\n# two\n[[a]]\n[a.c]\ny = 2\n\n[d]\n"
+    assert edited("[[a]]\n[[a.b]]\n[[a]]\n", { e => e.push("a[0].b", table_with([]))? })? ==
+        "[[a]]\n[[a.b]]\n\n[[a.b]]\n\n[[a]]\n"
+}
+
+test "a table with a header that is set again keeps the header and gets new pairs" {
+    let text = "# about a\n[a] # a\n# old\nx = 1 # one\n\n[z]\n\n[a.b]\ny = 1\n"
+    assert edited(text, { e => e.set("a", table_with([("k", .Int(1)), ("l", .Int(2))]))? })? ==
+        "# about a\n[a] # a\nk = 1\nl = 2\n\n[z]\n"
+    assert edited(text, { e => e.set("a", table_with([]))? })? == "# about a\n[a] # a\n\n[z]\n"
+    assert edited("[[a]]\nx = 1\n[[a]]\n  x = 2", { e => e.set("a[1]", table_with([("y", .Int(3))]))? })? ==
+        "[[a]]\nx = 1\n[[a]]\n  y = 3"
+    assert edited("[a.b]\nx = 1\n\n[a.c]\n\n[d]\n", { e => e.set("a", table_with([("y", .Int(3))]))? })? ==
+        "[a]\ny = 3\n\n[d]\n"
+}
+
+test "another value in place of a table takes all its sections away" {
+    let text = "v = 1\n\n[a]\nx = 1\n\n[z]\n\n[a.b]\ny = 1\n"
+    assert edited(text, { e => e.set("a", .Int(5))? })? == "v = 1\na = 5\n\n[z]\n"
+    assert edited("[a]\nx = 1\n\n[z]\n", { e => e.set("a", .Int(5))? })? == "a = 5\n\n[z]\n"
+    assert edited("[a]\nx = 1\n", { e => e.set("a", .Int(5))? })? == "a = 5\n"
+    assert edited("[z]\n\n[a]\nx = 1\n", { e => e.set("a", .Int(5))? })? == "a = 5\n\n[z]\n"
+    assert edited("[p]\nq = 1\n\n[p.a]\nx = 1\n\n[z]\n", { e => e.set("p.a", .Int(5))? })? == "[p]\nq = 1\na = 5\n\n[z]\n"
+    assert edited("[z]\n\n[p.a]\nx = 1\n[p.b]\n", { e => e.set("p.a", .Int(5))? })? == "[z]\n\n[p]\na = 5\n[p.b]\n"
+    assert edited("[[a]]\nx = 1\n\n[[a]]\n", { e => e.set("a", .Array([.Int(1)]))? })? == "a = [1]\n"
+    assert edited("d.x = 1 # x\nk = 2\nd.y = 1\n[d.s]\n", { e => e.set("d", .Int(5))? })? == "d = 5\nk = 2\n"
+}
+
+test "remove takes a pair with its line and leaves the comments above" {
+    let text = "a = 1 # one\n# about b\nb = [\n  2\n] # two\n# about c\nc = 3\n"
+    assert edited(text, { e => assert e.remove("b")? })? == "a = 1 # one\n# about b\n# about c\nc = 3\n"
+    assert edited(text, { e => assert e.remove("a")? })? == "# about b\nb = [\n  2\n] # two\n# about c\nc = 3\n"
+    assert edited(text, { e => assert e.remove("c")? })? == "a = 1 # one\n# about b\nb = [\n  2\n] # two\n# about c\n"
+    assert edited("a = 1\r\n  b = 2", { e => assert e.remove("b")? })? == "a = 1\r\n"
+    assert edited("\u{feff}a = 1", { e => assert e.remove("a")? })? == "\u{feff}"
+}
+
+test "remove answers whether there was something" {
+    let editor = Editor.open("a = [1]\n[t]\n")?
+    for name in ["b", "a[1]", "a[-2]", "a.b", "t[0]", "t.x.y", "b.c[3].d"] { assert !editor.remove(name)? }
+    assert editor.text() == "a = [1]\n[t]\n"
+    assert editor.remove("t")?
+    assert !editor.remove("t")?
+}
+
+test "blank lines on both sides of what is removed become one side" {
+    assert edited("a = 1\n\nb = 2\n\n\nc = 3\n", { e => assert e.remove("b")? })? == "a = 1\n\nc = 3\n"
+    assert edited("a = 1\n\nb = 2\nc = 3\n", { e => assert e.remove("b")? })? == "a = 1\n\nc = 3\n"
+    assert edited("a = 1\nb = 2\n\nc = 3\n", { e => assert e.remove("b")? })? == "a = 1\n\nc = 3\n"
+    assert edited("b = 2\n\nc = 3\n", { e => assert e.remove("b")? })? == "c = 3\n"
+    assert edited("a = 1\n\n  \nb = 2\n", { e => assert e.remove("b")? })? == "a = 1\n"
+    assert edited("a = 1\r\n\r\nb = 2\r\n\r\n", { e => assert e.remove("b")? })? == "a = 1\r\n"
+}
+
+test "remove takes a table with all its sections and the comments in them" {
+    let text = """
+        [a]
+        x = 1
+
+        # about b
+        [b] # b
+        # in b
+        y = 2
+        # y = 3
+
+        # between
+
+        [b.c]
+        z = 3
+
+        # about d
+        [d]
+        w = 4
+
+        [b.e]
+        v = 5
+
+        """
+    assert edited(text, { e => assert e.remove("b")? })? == """
+        [a]
+        x = 1
+
+        # about b
+
+        # between
+
+        # about d
+        [d]
+        w = 4
+
+        """
+    assert edited(text, { e => assert e.remove("d")? && e.remove("a")? })? == """
+        # about b
+        [b] # b
+        # in b
+        y = 2
+        # y = 3
+
+        # between
+
+        [b.c]
+        z = 3
+
+        # about d
+
+        [b.e]
+        v = 5
+
+        """
+}
+
+test "remove finds a table made of dotted keys wherever they stand" {
+    let text = "[t]\nd.x = 1\nk = 2\nd.y.z = 3\n\n[t.d.s]\nq = 4\n\n[u]\n"
+    assert edited(text, { e => assert e.remove("t.d")? })? == "[t]\nk = 2\n\n[u]\n"
+    assert edited(text, { e => assert e.remove("t.d.y")? })? == "[t]\nd.x = 1\nk = 2\n\n[t.d.s]\nq = 4\n\n[u]\n"
+    assert edited(text, { e => assert e.remove("t")? })? == "[u]\n"
+}
+
+test "remove takes one element of an array of tables with what belongs to it" {
+    let text = "[[a]]\nx = 1\n\n[[a]]\nx = 2\n[a.b]\ny = 2\n\n[[a]]\nx = 3\n"
+    assert edited(text, { e => assert e.remove("a[1]")? })? == "[[a]]\nx = 1\n\n[[a]]\nx = 3\n"
+    assert edited(text, { e => assert e.remove("a[-1]")? })? == "[[a]]\nx = 1\n\n[[a]]\nx = 2\n[a.b]\ny = 2\n"
+    assert edited(text, { e => assert e.remove("a")? })? == ""
+}
+
+test "a table stays, empty, when the last thing that made it is removed" {
+    assert edited("a.b = 1 # b\nc = 2\n", { e => assert e.remove("a.b")? })? == "a = {}\nc = 2\n"
+    assert edited("[t]\n  a.b.c = 1\n", { e => assert e.remove("t.a.b.c")? })? == "[t]\n  a.b = {}\n"
+    assert edited("[z]\n\n# about b\n[a.b] # b\nx = 1\n", { e => assert e.remove("a.b")? })? == "[z]\n\n# about b\n[a]\n"
+    assert edited("[a.b.c]\n[a.b.c.d]\n[z]\n", { e => assert e.remove("a.b.c")? })? == "[a.b]\n[z]\n"
+    assert edited("[a.b]\n[[a.b.c]]\n", { e => assert e.remove("a.b")? })? == "[a]\n"
+    assert edited("[a]\nx = 1\n", { e => assert e.remove("a.x")? })? == "[a]\n"
+}
+
+test "an array of tables stays, empty, when its last element is removed" {
+    assert edited("v = 1\n\n[z]\n\n[[a]]\nx = 1\n", { e => assert e.remove("a[0]")? })? == "v = 1\na = []\n\n[z]\n"
+    assert edited("[p]\nq = 1\n\n[[p.a]]\nx = 1\n", { e => assert e.remove("p.a[0]")? })? == "[p]\nq = 1\na = []\n"
+    assert edited("[[p.a]]\nx = 1\n", { e => assert e.remove("p.a[0]")? })? == "[p]\na = []\n"
+}

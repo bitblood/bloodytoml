@@ -1,0 +1,50 @@
+namespace bloodytoml
+
+priv fn int_at(root: Node, name: str) -> Option<i64> fails { Error } {
+    if root.find(name)? is .Some(node) { node.as_i64() } else { .None }
+}
+
+priv fn id_at(root: Node, name: str) -> Option<u64> fails { Error } {
+    if root.find(name)? is .Some(node) { .Some(node.id()) } else { .None }
+}
+
+test "find follows keys, quoted keys and places in arrays" {
+    let doc = parse("[server]\nports = [80, 443]\n[site.\"example.com\"]\nport = 1\n")?
+    let root = doc.root()
+    assert int_at(root, "server.ports[1]")? == .Some(443)
+    assert int_at(root, "server.ports[-1]")? == .Some(443)
+    assert int_at(root, "server.ports[-2]")? == .Some(80)
+    assert int_at(root, "site.\"example.com\".port")? == .Some(1)
+    assert int_at(root, "site.'example.com'.port")? == .Some(1)
+    for name in ["server.ports[2]", "server.ports[-3]", "server.ports.x", "server[0]", "nothing"] {
+        assert root.find(name)?.is_none()
+    }
+}
+
+test "path names a node so that find gets it again" {
+    let doc = parse("a = [{ 'b c' = [1, 2] }]\n[[x.y]]\nz = 1\n[[x.y]]\nz = 2\n")?
+    let root = doc.root()
+    let names: Vec<str> = []
+    for id in 1..doc.node_count() {
+        let .Some(node) = root.node(id) else { continue }
+        let name = node.path()
+        assert id_at(root, name)? == .Some(id)
+        names.push(name)
+    }
+    assert names == [
+        "a", "a[0]", "a[0].\"b c\"", "a[0].\"b c\"[0]", "a[0].\"b c\"[1]",
+        "x", "x.y", "x.y[0]", "x.y[0].z", "x.y[1]", "x.y[1].z",
+    ]
+}
+
+test "find refuses a name that is not written right and points into the name" {
+    let doc = parse("[s]\na = 1")?
+    let root = doc.root()
+    for name in ["", ".", "a.", "a..b", ".a", "a[", "a[x]", "a]b", "a b"] {
+        assert (try root.find(name)) is .Err(Error { kind: .BadName, .. })
+    }
+    let .Some(s) = root.get("s") else { fail std.NotFound {} }
+    let .Err(e) = try s.find("a.\"é\"..b") else { fail std.NotFound {} }
+    assert e == Error { kind: .BadName, key: "a.\"é\"..b", line: 1, column: 7, offset: 7 }
+    assert (try doc.to_table().find("a.\"é\"..b")) == .Err(e)
+}
